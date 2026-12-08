@@ -689,6 +689,7 @@ def _run_pipeline(
         input_path=input_path,
         output_path=None,
         pdf_path=pdf_path,
+        artifacts_dir=base_config.artifacts_dir or (input_path + ".artifacts"),
     )
     if page_heuristic_threshold is not None:
         config.page_heuristic_threshold = page_heuristic_threshold
