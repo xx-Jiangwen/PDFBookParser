@@ -34,5 +34,14 @@
   "refine_levels": true,
   "catalog_gap_fill": true,
   "expand_title_candidates": true,
-  "max_llm_pages": 0
+  "max_llm_pages": 0,
+  "toc_scan_pages": 0,
+  "toc_scan_tail": true,
+  "llm_page_batch_size": 5,
+  "vlm_page_batch_size": 6,
+  "toc_candidate_threshold": 0.25,
+  "max_concurrency": 4,
+  "llm_max_retries": 2,
+  "toc_chunk_pages": 3,
+  "artifacts_dir": null
 }
