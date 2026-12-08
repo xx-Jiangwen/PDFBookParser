@@ -23,7 +23,10 @@ from .models import PAGE_NON_TOC, PAGE_TOC
 
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _TOC_WORDS = {"toc", "catalog", "contents", "目录", "目录页", "目錄"}
-_NON_TOC_WORDS = {"non_toc", "nontoc", "content", "body", "非目录", "非目录页", "正文", "正文页"}
+_NON_TOC_WORDS = {
+    "non_toc", "nontoc", "non-toc", "not_toc", "not-toc", "nottoc", "not toc",
+    "content", "body", "非目录", "非目录页", "正文", "正文页",
+}
 _LOG = logging.getLogger("pdfbookparser.models")
 
 
@@ -373,7 +376,7 @@ class ModelGateway:
             return None
         system = (
             "你是 PDF 目录页分类器。只判断标记页，按页号返回 JSON 数组 "
-            "[{page,type,score,reason}]。"
+            "[{page,type,score,reason}]；type 只能是 \"toc\" 或 \"non_toc\"。"
         )
         chunks = []
         if entries[0].get("prev"):
@@ -403,7 +406,7 @@ class ModelGateway:
             {
                 "type": "text",
                 "text": "判断每张图片是否为目录页。逐页按页号输出 JSON 数组 "
-                "[{page,type,score,reason}]。",
+                "[{page,type,score,reason}]；type 只能是 \"toc\" 或 \"non_toc\"。",
             }
         ]
         for entry in entries:

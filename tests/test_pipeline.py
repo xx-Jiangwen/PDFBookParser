@@ -217,6 +217,16 @@ class PageFusionTest(unittest.TestCase):
         self.assertGreaterEqual(toc_score, 0.5)
 
 
+class PageTypeNormalizationTest(unittest.TestCase):
+    def test_not_toc_variants_are_non_toc(self):
+        from pdfbookparser.llm import normalize_page_type
+        from pdfbookparser.models import PAGE_NON_TOC
+
+        for value in ("non_toc", "not_toc", "not-toc", "NOT TOC", "正文页"):
+            self.assertEqual(normalize_page_type(value), PAGE_NON_TOC, value)
+        self.assertEqual(normalize_page_type("toc"), PAGE_TOC)
+
+
 class TocTextTest(unittest.TestCase):
     def test_parse_levels_and_pages(self):
         text = "第一章 绪论 . . . 3\n1.1 背景 . . . 3\n第二章 方法 . . . 4"
