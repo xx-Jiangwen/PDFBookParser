@@ -1,0 +1,335 @@
+"""目录树构建。
+
+对应专利步骤 S40：文本 LLM 抽取 + 页面图像 VLM 抽取 + 提示词融合。
+模型不可用时，使用目录文本的行级规则抽取作为降级路径。
+"""
+
+from __future__ import annotations
+
+import re
+import logging
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .config import Config
+from .llm import ModelGateway
+from .models import PageData, TocItem, TocNode
+from .pdf import PageImageRenderer
+from .similarity import normalize_title
+
+_LOG = logging.getLogger("pdfbookparser.toc")
+
+_LEADER_RE = re.compile(r"(?:\s*[.．·…]\s*){2,}")
+_TRAILING_PAGE_RE = re.compile(r"^(.*?)(?:\s+|[.．·…]+)\s*(\d{1,4})\s*$")
+_HEADING_NO_RE = re.compile(r"^第[一二三四五六七八九十百千0-9]+[章篇部卷节]")
+_NUMBERING_RE = re.compile(r"^(\d+(?:\.\d+)+)[\s.、]?")
+
+
+def _clean_title(text: str) -> str:
+    text = _LEADER_RE.sub(" ", text or "")
+    text = re.sub(r"\s+", " ", text).strip(" .．·…\t")
+    return text
+
+
+def _infer_level(title: str, previous_level: Optional[int]) -> int:
+    title = title.strip()
+    numbered = _NUMBERING_RE.match(title)
+    if numbered:
+        return min(6, numbered.group(1).count(".") + 1)
+    if _HEADING_NO_RE.match(title):
+        return 1
+    if re.match(r"^[一二三四五六七八九十]+[、.．]", title):
+        return 2
+    if title.startswith(("附", "附录")):
+        return 2
+    if re.search(r"(列传|本纪|世家|表|书)", title) and len(title) >= 4:
+        return 1
+    if title.startswith("卷"):
+        return 1
+    if previous_level and len(title) <= 12:
+        return min(6, previous_level + 1)
+    return previous_level or 1
+
+
+def parse_toc_text(text: str) -> List[TocItem]:
+    """目录文本降级抽取：逐行识别标题、层级与印刷页码。"""
+    items: List[TocItem] = []
+    previous_level: Optional[int] = None
+
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        if not line or re.fullmatch(r"\d+", line):
+            continue
+        if normalize_title(line) in {"目录", "contents", "tableofcontents"}:
+            continue
+
+        line = _LEADER_RE.sub(" ", line)
+        line = re.sub(r"\s+", " ", line).strip()
+
+        page_no: Optional[int] = None
+        match = _TRAILING_PAGE_RE.match(line)
+        if match:
+            title_part = _clean_title(match.group(1))
+            number = int(match.group(2))
+            # 标题部分必须包含非数字字符，避免把纯编号当条目
+            if title_part and re.search(r"[^\d]", title_part):
+                line = title_part
+                page_no = number
+        line = _clean_title(line)
+        if not line or re.fullmatch(r"\d+", line):
+            continue
+
+        level = _infer_level(line, previous_level)
+        previous_level = level
+        # Printed numbering cannot identify the PDF physical page when covers,
+        # roman-numbered front matter, or inserted pages exist. Keep it as evidence
+        # and leave physical page resolution to matched body headings.
+        page_idx = None
+        items.append(
+            TocItem(
+                title=line,
+                level=level,
+                page_no=page_no,
+                page_idx=page_idx,
+                source="fallback",
+            )
+        )
+    return items
+
+
+def _extract_items(raw: Any) -> List[Any]:
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        for key in ("items", "toc", "catalog", "titles", "children", "data"):
+            value = raw.get(key)
+            if isinstance(value, list):
+                return value
+            if isinstance(value, dict):
+                nested = _extract_items(value)
+                if nested:
+                    return nested
+        # 单节点
+        if any(key in raw for key in ("title", "name", "heading", "text")):
+            return [raw]
+    return []
+
+
+def _normalize_items(raw: Any, source: str) -> List[TocItem]:
+    items: List[TocItem] = []
+    for entry in _extract_items(raw):
+        if not isinstance(entry, dict):
+            continue
+        title = entry.get("title") or entry.get("name") or entry.get("heading") or entry.get("text")
+        if not isinstance(title, str):
+            continue
+        title = _clean_title(title)
+        if not title:
+            continue
+
+        level = entry.get("level", entry.get("lvl", entry.get("depth", 1)))
+        try:
+            level = int(level)
+        except (TypeError, ValueError):
+            level = 1
+        level = max(1, min(6, level))
+
+        page_no = entry.get("page", entry.get("page_no", entry.get("page_number")))
+        try:
+            page_no = int(page_no) if page_no is not None else None
+        except (TypeError, ValueError):
+            page_no = None
+
+        page_idx = entry.get("page_idx")
+        try:
+            page_idx = int(page_idx) if page_idx is not None else None
+        except (TypeError, ValueError):
+            page_idx = None
+        # A caller-provided physical page_idx is trusted; deriving it from a
+        # printed page number assumes away front matter and is unsafe.
+
+        items.append(
+            TocItem(
+                title=title,
+                level=level,
+                page_no=page_no,
+                page_idx=page_idx,
+                source=source,
+            )
+        )
+    return items
+
+
+def _merge_fallback(text_items: List[TocItem], image_items: List[TocItem]) -> List[TocItem]:
+    """无 LLM 融合时的本地合并：文本为主，图像补页码/补条目。"""
+    if not text_items:
+        return image_items
+    if not image_items:
+        return text_items
+
+    image_by_title = {normalize_title(item.title): item for item in image_items}
+    merged: List[TocItem] = []
+    used_images = set()
+    for item in text_items:
+        key = normalize_title(item.title)
+        counterpart = image_by_title.get(key)
+        page_no = item.page_no
+        page_idx = item.page_idx
+        if counterpart is not None:
+            used_images.add(key)
+            page_no = page_no if page_no is not None else counterpart.page_no
+            page_idx = page_idx if page_idx is not None else counterpart.page_idx
+        merged.append(
+            TocItem(
+                title=item.title,
+                level=item.level,
+                page_no=page_no,
+                page_idx=page_idx,
+                source="merged",
+            )
+        )
+
+    # 文本结果明显少于图像结果时，追加图像中未出现的条目
+    if len(image_items) > len(text_items) * 1.5:
+        for item in image_items:
+            if normalize_title(item.title) not in used_images:
+                merged.append(
+                    TocItem(
+                        title=item.title,
+                        level=item.level,
+                        page_no=item.page_no,
+                        page_idx=item.page_idx,
+                        source="vlm",
+                    )
+                )
+    return merged
+
+
+def _fill_pages(items: List[TocItem], fallback: List[TocItem]) -> None:
+    if not fallback:
+        return
+    fallback_by_title = {normalize_title(item.title): item for item in fallback}
+    for item in items:
+        if item.page_no is None:
+            counterpart = fallback_by_title.get(normalize_title(item.title))
+            if counterpart is not None:
+                item.page_no = counterpart.page_no
+                item.page_idx = counterpart.page_idx
+
+
+def items_to_tree(items: Sequence[TocItem], root_title: str = "__root__") -> TocNode:
+    """把扁平目录项按 level 组装为树；异常层级自动夹逼。"""
+    root = TocNode(title=root_title, level=0)
+    stack: List[TocNode] = [root]
+    for item in items:
+        level = max(1, item.level)
+        if len(stack) > 1:
+            level = min(level, stack[-1].level + 1)
+        while len(stack) > 1 and stack[-1].level >= level:
+            stack.pop()
+        node = TocNode(
+            title=item.title,
+            level=level,
+            page_start=item.page_idx,
+            page_end=item.page_idx,
+            metadata={
+                "toc_page_no": item.page_no,
+                "toc_page_idx": item.page_idx,
+                "source": item.source,
+            },
+        )
+        stack[-1].add_child(node)
+        stack.append(node)
+    return root
+
+
+class TocBuilder:
+    def __init__(
+        self,
+        config: Config,
+        gateway: ModelGateway,
+        renderer: Optional[PageImageRenderer] = None,
+    ):
+        self.config = config
+        self.gateway = gateway
+        self.renderer = renderer
+
+    def build(
+        self,
+        pages: List[PageData],
+        toc_page_indices: Sequence[int],
+    ) -> Tuple[List[TocItem], TocNode, Dict[str, Any]]:
+        toc_pages = [pages[i] for i in sorted(set(toc_page_indices)) if 0 <= i < len(pages)]
+        toc_text = "\n".join(
+            page.full_text(max_chars=self.config.max_page_chars) for page in toc_pages
+        )
+        if len(toc_text) > 24000:
+            toc_text = toc_text[:24000]
+
+        images: List[bytes] = []
+        image_paths: Dict[int, str] = {}
+        can_render = bool(self.renderer and self.renderer.available)
+        if can_render and (self.gateway.vlm_available or self.config.images_dir):
+            if self.gateway.vlm_available:
+                for page in toc_pages:
+                    data = self.renderer.render(page.page_idx)  # type: ignore[union-attr]
+                    if data:
+                        images.append(data)
+            if self.config.images_dir:
+                image_paths = self.renderer.save_pages(  # type: ignore[union-attr]
+                    [page.page_idx for page in toc_pages], self.config.images_dir
+                )
+
+        fallback_items = parse_toc_text(toc_text)
+
+        text_raw = self.gateway.extract_toc_text(toc_text) if self.gateway.llm_available else None
+        image_raw = self.gateway.extract_toc_images(images) if images else None
+        text_items = _normalize_items(text_raw, "llm")
+        image_items = _normalize_items(image_raw, "vlm")
+
+        merged_raw = None
+        if text_items and image_items and self.gateway.llm_available:
+            merged_raw = self.gateway.merge_toc(text_raw, image_raw)
+        merged_items = _normalize_items(merged_raw, "merged")
+
+        source = "fallback"
+        if merged_items:
+            items = merged_items
+            source = "llm+vlm+merge"
+            _fill_pages(items, fallback_items)
+        elif text_items and image_items:
+            items = _merge_fallback(text_items, image_items)
+            source = "llm+vlm+heuristic_merge"
+            _fill_pages(items, fallback_items)
+        elif text_items:
+            items = text_items
+            source = "llm"
+            _fill_pages(items, fallback_items)
+        elif image_items:
+            items = image_items
+            source = "vlm"
+            _fill_pages(items, fallback_items)
+        else:
+            items = fallback_items
+            source = "fallback"
+
+        root = items_to_tree(items)
+        meta = {
+            "source": source,
+            "item_count": len(items),
+            "fallback_item_count": len(fallback_items),
+            "llm_item_count": len(text_items),
+            "vlm_item_count": len(image_items),
+            "merged_item_count": len(merged_items),
+            "toc_text_chars": len(toc_text),
+            "images_rendered": len(images),
+            "image_paths": image_paths,
+            "degraded": list(self.gateway.degraded),
+        }
+        _LOG.info(
+            "toc extraction source=%s items=%d fallback=%d llm=%d vlm=%d merged=%d toc_pages=%s",
+            source, len(items), len(fallback_items), len(text_items), len(image_items),
+            len(merged_items), [page.page_idx + 1 for page in toc_pages],
+        )
+        return items, root, meta

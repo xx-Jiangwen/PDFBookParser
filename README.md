@@ -1,0 +1,231 @@
+# PDF Book Parser
+
+把 PDF 的 MinerU 解析结果还原成「以 PDF 为根节点、章节逐级嵌套」的结构化 JSON。
+
+实现依据专利《PDF文档内容处理方法、装置、设备、存储介质及程序产品》（授权公告号 **CN120930593 B**），完整技术说明见 [docs/专利技术实现方案.md](docs/专利技术实现方案.md)。
+
+## 能力
+
+- 仅适配 MinerU **v2 分页嵌套格式**，统一归一化为按页组织的待处理数据集。
+- LLM 文本 + VLM 图像双通道页面分类，按并集最长连续、交集连续区间、交集密度、回退规则融合目录页范围。
+- 目录页文本 LLM 抽取 + 页面图像 VLM 抽取，再交 LLM 融合为目录树。
+- 目录标题与正文标题的「语义相似度 + 文本相似度」加权匹配，Forward-only 强匹配 + 区间弱匹配，一对一约束。
+- 短行标题扩展：除 `type=title` 外，把“卷八十六 / 第七章 / 附录一 / 1.2”等独占短行纳入正文标题候选，并推断 `text_level`。
+- 目录补目：强/弱匹配都失败的正文标题按位置补入目录骨架，节点标记 `source=inferred`，单独计数且不混同原目录。
+- 按标题切分正文、跨页归属、`section_map`、标题使用计数器，输出嵌套结构。
+- 原文对照：浏览器端用本地打包的 **pdf.js** 渲染原始 PDF，与解析出的章节内容左右分栏、按页码同步滚动；不依赖 CDN，也不需要前端构建。
+- 模型、阈值、权重、数据路径均可配置；无 API Key 或模型不可用时自动走规则/相似度离线路径。
+
+## 快速开始
+
+```bash
+# 离线运行：不需要任何模型服务
+python3 -m pdfbookparser \
+  --input "/path/to/xxxx_content_list_v2.json" \
+  --pdf "/path/to/xxxx_origin.pdf" \
+  --output "output/structured.json" \
+  --offline
+
+# 使用模型：通过环境变量提供 OpenAI 兼容接口
+export PDFBP_LLM_BASE_URL="https://api.openai.com/v1"
+export PDFBP_LLM_API_KEY="sk-..."
+export PDFBP_MINERU_API_TOKEN="your-mineru-token"
+export PDFBP_LLM_MODEL="gpt-4o-mini"
+export PDFBP_VLM_MODEL="gpt-4o-mini"
+export PDFBP_EMBEDDING_MODEL="text-embedding-3-small"
+
+python3 -m pdfbookparser \
+  --input "/path/to/xxxx_content_list_v2.json" \
+  --pdf "/path/to/xxxx_origin.pdf" \
+  --output "output/structured.json"
+```
+
+也可以使用 JSON 配置：
+
+```bash
+cp config.example.json config.json
+python3 -m pdfbookparser --config config.json
+```
+
+本地密钥建议放在 `config.local.json`（已被 `.gitignore` 排除），不要写入 `config.example.json` 或 README：
+
+```bash
+cp config.example.json config.local.json
+chmod 600 config.local.json
+python3 -m pdfbookparser --config config.local.json --input ... --output ...
+```
+
+MinerU Token 也可作为 `mineru_api_token` 写入此本地配置，或通过 `PDFBP_MINERU_API_TOKEN` 环境变量提供；启动本地服务后，仅上传 PDF 即会触发 MinerU 云端解析。
+
+`--pdf` 可省略，程序会在输入 JSON 所在目录自动寻找 `*_origin.pdf`，再退化为任意 PDF。没有 PDF 或未安装 PyMuPDF 时，VLM 通道自动降级。
+
+## 项目展示页与本地解析服务
+
+`pdfbookparser/static/` 是项目的门面：用「以目录为骨架」的叙事讲清五步解析链路、双模型识别、匹配策略与能力边界，并提供一个可操作的上传演示。没有前端框架，也不需要构建步骤。
+
+### 启动本地服务
+
+```bash
+python3 -m pdfbookparser.server
+# 打开 http://127.0.0.1:8765/
+
+# 可选参数
+python3 -m pdfbookparser.server --port 8877 --open
+python3 -m pdfbookparser.server --mineru-dir /path/to/MinerU
+python3 -m pdfbookparser.server --config config.json --online
+```
+
+本地服务接口：
+
+- `GET /`：项目展示与演示页
+- `GET /api/health`：服务状态、离线模式与模型就绪信息
+- `GET /api/sample`：项目内置示例
+- `POST /api/parse`：上传 PDF / MinerU content_list JSON / 已解析 JSON
+- `GET /vendor/*`：随页面打包的第三方资源（pdf.js 的 build、cmaps、standard_fonts）
+
+页面支持三种输入方式：
+
+1. **MinerU v2 content_list JSON**：直接走 `parse_pdf_book` 流水线，旧版扁平格式会明确拒绝。
+2. **PDF + JSON**：同时上传时，JSON 作为解析输入，PDF 用于页面图像与页码核对。
+3. **仅 PDF**：
+   - 自动计算 PDF SHA-256，先查完整结果缓存；相同 PDF 且解析配置未变时直接返回，不再调用 MinerU、LLM 或 Embedding；
+   - 若完整结果缓存未命中，再查 MinerU v2 中间结果缓存，命中时跳过 MinerU 云端，但按当前配置重新运行目录识别与匹配；
+   - 也会按 PDF SHA-256 精确查找 `~/MinerU`（或 `--mineru-dir` / `PDFBP_MINERU_DIR` 指定目录）中的本机 MinerU 产物；
+   - 所有缓存都未命中时，配置 `PDFBP_MINERU_API_TOKEN` 后自动调用 MinerU 云端，并缓存中间结果和最终结构化结果。
+
+缓存默认保存在 `~/.cache/pdfbookparser/`，可通过 `PDFBP_CACHE_DIR` 更改。完整结果缓存键包含 PDF 内容哈希、解析配置、模型配置及解析器版本；更改这些条件会自动使完整结果缓存失效，但仍可复用 MinerU 中间结果。上传页的「强制重新解析」仅作为手动覆盖选项，正常使用不需要勾选。
+
+MinerU 云端解析采用官方 v4 本地文件批量上传接口，模型默认 `vlm`，可通过 `PDFBP_MINERU_MODEL_VERSION` 设为 `pipeline`。MinerU 限制单文件不超过 200 MB、200 页。Token 只由本地服务端读取，不会传给浏览器。
+
+默认强制离线规则路径，不需要任何模型 Key；只有传入 `--online` 且模型配置完整时才允许调用 LLM / VLM / Embedding。`/api/parse` 返回的 `source` 字段会标明本次实际使用的是 `result_cache`、`mineru_cache`、`mineru_artifact`、`mineru_api`、`mineru_json` 或 `parsed_result`。
+
+### 原文与解析结果对照
+
+上传 PDF 后，演示页的「原文对照」区会用浏览器端 **pdf.js** 渲染原始页面，右侧显示同一章节的结构化内容：
+
+- 点击「目录与匹配」里的标题，左右两侧会跳到该标题对应的页码，右侧定位到同一章节；
+- 滚动任意一侧，另一侧会按 `page_idx` 对齐；顶部页码指示器显示当前页；
+- 支持章节下拉切换、上一章 / 下一章，以及右侧「在原文中定位」反向定位；
+- 窗口宽度小于 900px 时降级为「原文页 / 解析结果」切换式单栏。
+
+pdf.js 已打包在 `pdfbookparser/static/vendor/pdfjs/`（`build/`、`cmaps/`、`standard_fonts/`），页面只使用相对路径，不请求 CDN，也不需要前端构建步骤；pdf.js 以 Apache-2.0 许可分发，许可证见 `vendor/pdfjs/LICENSE`。静态预览与 GitHub Pages 会自动加载随页面打包的 `static/data/sample.pdf`，因此没有后端也能体验对照；上传自己的 PDF 则需要启动本地服务。
+
+### 配置 API Key
+
+推荐使用环境变量（OpenAI 兼容接口）：
+
+```bash
+export PDFBP_LLM_BASE_URL="https://api.openai.com/v1"
+export PDFBP_LLM_API_KEY="sk-..."
+export PDFBP_LLM_MODEL="gpt-4o-mini"
+export PDFBP_VLM_MODEL="gpt-4o-mini"
+export PDFBP_EMBEDDING_MODEL="text-embedding-3-small"
+
+# 允许在线模型；任一模型不可用时会逐级降级
+python3 -m pdfbookparser.server --online
+```
+
+也可以使用 JSON 配置文件：
+
+```bash
+cp config.example.json config.local.json
+# 编辑 config.local.json 中的 llm / vlm / embedding 字段
+chmod 600 config.local.json
+python3 -m pdfbookparser.server --config config.local.json --online
+```
+
+服务默认在终端以 `INFO` 级别输出解析阶段日志，包括逐页目录判断、目录抽取来源、Embedding 批次、逐项标题匹配分数与任务耗时。可用 `PDFBP_LOG_LEVEL=WARNING` 减少日志量；日志不包含 API Key 或正文段落。
+
+`config.local.json`、`*.local.json`、`.env*` 均已写入 `.gitignore`，避免本地密钥进入仓库。环境变量优先于配置文件。页面会通过 `/api/health` 自动显示「本地服务 · 离线模式」或「本地服务 · 在线模式」，并在上传面板解释当前结果会走哪条路径。
+
+新增开关（默认均开启）：
+
+- `catalog_gap_fill` / `PDFBP_CATALOG_GAP_FILL`：关闭后未匹配正文标题不再补入目录树。
+- `expand_title_candidates` / `PDFBP_EXPAND_TITLE_CANDIDATES`：关闭后只使用 `type=title` 的块作为正文标题。
+- `embedding_batch_size` / `PDFBP_EMBEDDING_BATCH_SIZE`：单次 Embedding 请求的最大文本数，默认 `25`，适配 DashScope 等有批大小限制的接口。
+- CLI 对应 `--no-catalog-gap-fill`、`--no-expand-title-candidates`、`--embedding-batch-size`。
+
+### 本地预览静态页
+
+```bash
+cd pdfbookparser/static
+python3 -m http.server 8000
+# 打开 http://localhost:8000/
+```
+
+纯静态预览没有 `/api/parse` 后端，页面会自动读取 `pdfbookparser/static/data/sample.json`（内置《史记·人物列传选》解析结果）作为 mock 数据，并明确提示「静态示例模式」。上传区会引导你启动本地服务，不会真的发起解析。原文对照区会同时加载 `static/data/sample.pdf`，因此没有后端也可以体验左右对照。
+
+### 发布到 GitHub Pages
+
+仓库已附 GitHub Actions workflow（`.github/workflows/pages.yml`），它会直接将 `pdfbookparser/static` 发布为 Pages 站点，不执行前端构建：
+
+1. 把仓库推送到 GitHub。
+2. 进入仓库 **Settings → Pages → Build and deployment**，把 Source 设为 **GitHub Actions**。
+3. 推送到 `main` 分支；workflow 会自动发布 `pdfbookparser/static`。
+
+GitHub Pages 是纯静态环境，因此部署后的页面会自动使用内置示例数据与示例 PDF；要上传自己的文件，请克隆仓库并在本地启动服务。页面所有资源（包括 `vendor/pdfjs`）都使用相对路径，支持项目页、用户主页和自定义域名。
+
+如果使用自定义域名，页面不会自动推断 GitHub 仓库地址。可在 `pdfbookparser/static/index.html` 的 `<meta name="github-repo" content="">` 中填入仓库 URL，页头会显示 GitHub 链接；部署在 `*.github.io` 时会自动推断，无需配置。
+
+## 输入
+
+- 仅支持 MinerU v2：顶层按页分组，`title` / `paragraph` 使用嵌套 `content`，标题层级在 `content.level`。
+- 旧版扁平 JSON 会明确拒绝；目录印刷页码不直接换算为 PDF 物理页，物理范围由正文标题匹配确定。
+
+## 输出
+
+根节点即 PDF，章节作为 `children` 逐级嵌套。每个节点包含：
+
+```json
+{
+  "title": "孟尝君列传 第十五",
+  "level": 1,
+  "page_start": 5,
+  "page_end": 12,
+  "content": [
+    {"type": "paragraph", "text": "……", "page_idx": 5}
+  ],
+  "children": [],
+  "metadata": {
+    "match_score": 1.0,
+    "match_kind": "strong",
+    "source": "llm",
+    "title_usage": 1
+  }
+}
+```
+
+文档级还包含 `toc_pages`、`section_map`、`title_page_ranges`、`title_usage_counter`、`match_table`、`inferred_sections`、`page_classification` 与 `metadata`（模型降级信息、目录抽取来源、匹配统计等）。
+
+补目节点仍位于 `children` 中，但 `metadata.source = "inferred"`、`metadata.inferred = true`、`metadata.match_kind = "inferred"`；`inferred_sections` 单独列出补目标题、页码、插入位置与 `title_source`。`metadata.matching` 中保留原目录的 `catalog_count`、`matched_count`，并新增 `inferred_count` 与 `total_catalog_count`；`section_map` 中被补目的记录为 `matched=true`、`inferred=true`、`match_source="inferred"`。前端树、阅读视图、匹配图例会用「补目」标签和不同颜色区分。
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## 目录
+
+```
+pdfbookparser/
+  mineru.py          # MinerU v2 数据归一化
+  pdf.py             # PDF 页面图像渲染（可选 PyMuPDF）
+  llm.py             # LLM/VLM/Embedding 网关与降级
+  page_classifier.py # 页面类型识别与融合
+  toc.py             # 目录抽取、融合、目录树
+  matcher.py         # 标题强/弱匹配
+  backfill.py        # 内容回填与结构化输出
+  pipeline.py        # 端到端编排
+  cli.py             # 命令行入口
+  server.py          # 展示页与本地解析服务（/api/health、/api/sample、/api/parse、/vendor/*）
+  static/            # 项目展示与演示页（HTML/CSS/JS，无前端框架）
+    index.html
+    styles.css
+    app.js
+    data/sample.json # 静态部署时使用的内置示例解析结果
+    data/sample.pdf  # 静态部署时用于原文对照的内置示例 PDF
+    vendor/pdfjs/    # 本地打包的 pdf.js（build、cmaps、standard_fonts）
+.github/workflows/
+  pages.yml          # 将 static/ 发布到 GitHub Pages
+```

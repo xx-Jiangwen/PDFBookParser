@@ -1,0 +1,15 @@
+# Local secrets and machine-specific configuration
+config.local.json
+*.local.json
+.env
+.env.*
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+
+# Local IDE metadata and generated parse outputs
+.trae/
+output/

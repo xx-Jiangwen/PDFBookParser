@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdfbookparser"
+version = "0.2.0"
+description = "将 MinerU 解析结果还原为以 PDF 为根的嵌套结构化目录"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+pdf = ["PyMuPDF>=1.20"]
+
+[project.scripts]
+pdfbookparser = "pdfbookparser.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pdfbookparser*"]
+
+[tool.setuptools.package-data]
+pdfbookparser = [
+  "static/*",
+  "static/data/*",
+  "static/vendor/pdfjs/*",
+  "static/vendor/pdfjs/build/*",
+  "static/vendor/pdfjs/cmaps/*",
+  "static/vendor/pdfjs/standard_fonts/*",
+]

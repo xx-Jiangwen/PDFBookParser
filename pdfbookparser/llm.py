@@ -1,0 +1,400 @@
+"""LLM / VLM / Embedding 调用与离线降级。
+
+使用 OpenAI 兼容的 ``/chat/completions`` 与 ``/embeddings`` 接口，仅依赖标准库。
+密钥缺失、接口不可用或返回无法解析时，调用方自动使用规则/相似度降级路径。
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import time
+import re
+import urllib.error
+import urllib.request
+from typing import Any, Dict, List, Optional
+
+from .config import Config
+from .models import PAGE_NON_TOC, PAGE_TOC
+
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_TOC_WORDS = {"toc", "catalog", "contents", "目录", "目录页", "目錄"}
+_NON_TOC_WORDS = {"non_toc", "nontoc", "content", "body", "非目录", "非目录页", "正文", "正文页"}
+_LOG = logging.getLogger("pdfbookparser.models")
+
+
+def extract_json(text: str) -> Optional[Any]:
+    """从模型输出中尽力提取 JSON 对象或数组。"""
+    if not text:
+        return None
+    candidate = text.strip()
+    fenced = _JSON_BLOCK_RE.search(candidate)
+    if fenced:
+        candidate = fenced.group(1).strip()
+
+    try:
+        return json.loads(candidate)
+    except Exception:
+        pass
+
+    for opener, closer in (("{", "}"), ("[", "]")):
+        start = candidate.find(opener)
+        if start < 0:
+            continue
+        depth = 0
+        in_string = False
+        escape = False
+        for index in range(start, len(candidate)):
+            ch = candidate[index]
+            if in_string:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+            if ch == '"':
+                in_string = True
+            elif ch == opener:
+                depth += 1
+            elif ch == closer:
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(candidate[start : index + 1])
+                    except Exception:
+                        break
+    return None
+
+
+def _to_score(value: Any, default: float = 0.6) -> float:
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, score))
+
+
+def normalize_page_type(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if not text:
+        return None
+    if text in _TOC_WORDS or text.startswith("toc") or "目录页" in text:
+        return PAGE_TOC
+    if text in _NON_TOC_WORDS or "非目录" in text or "正文" in text:
+        return PAGE_NON_TOC
+    return None
+
+
+class ModelGateway:
+    """模型能力网关，统一处理提示词、JSON 解析与降级标记。"""
+
+    def __init__(self, config: Config):
+        self.config = config
+        self.degraded: List[str] = []
+        self._llm_failed = False
+        self._vlm_failed = False
+        self._embedding_failed = False
+        self._embedding_cache: Dict[str, List[float]] = {}
+        self.calls = {"llm": 0, "vlm": 0, "embedding": 0}
+
+    # ------------------------------------------------------------------ 能力
+    @property
+    def llm_available(self) -> bool:
+        return self.config.llm_ready and not self._llm_failed
+
+    @property
+    def vlm_available(self) -> bool:
+        return self.config.vlm_ready and not self._vlm_failed
+
+    @property
+    def embedding_available(self) -> bool:
+        return self.config.embedding_ready and not self._embedding_failed
+
+    def note(self, message: str) -> None:
+        if message not in self.degraded:
+            self.degraded.append(message)
+
+    # ------------------------------------------------------------------ HTTP
+    def _post(self, url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer %s" % self.config.llm_api_key,
+            },
+        )
+        with urllib.request.urlopen(request, timeout=self.config.llm_timeout) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("模型接口返回非 JSON 对象")
+        return data
+
+    def _chat_url(self) -> str:
+        base = self.config.llm_base_url.rstrip("/")
+        if base.endswith("/chat/completions"):
+            return base
+        return base + "/chat/completions"
+
+    def _embedding_url(self) -> str:
+        base = self.config.llm_base_url.rstrip("/")
+        if base.endswith("/embeddings"):
+            return base
+        return base + "/embeddings"
+
+    def _chat(
+        self,
+        messages: List[Dict[str, Any]],
+        model: str,
+        purpose: str,
+        channel: str = "llm",
+    ) -> Optional[str]:
+        self.calls["vlm" if channel == "vlm" else "llm"] += 1
+        started = time.monotonic()
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": self.config.llm_temperature,
+        }
+        try:
+            data = self._post(self._chat_url(), payload)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                pass
+            self.note("%s 调用失败(HTTP %s)%s" % (purpose, exc.code, (": " + detail) if detail else ""))
+            _LOG.warning("chat channel=%s task=%s status=http_%s elapsed=%.1fs", channel, purpose, exc.code, time.monotonic() - started)
+            if exc.code in (401, 403, 404):
+                self._mark_failed(channel)
+            return None
+        except Exception as exc:
+            self.note("%s 调用失败: %s" % (purpose, exc))
+            _LOG.exception("chat channel=%s task=%s status=error elapsed=%.1fs", channel, purpose, time.monotonic() - started)
+            self._mark_failed(channel)
+            return None
+
+        try:
+            choices = data.get("choices") or []
+            message = choices[0].get("message") if choices else None
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, list):
+                content = "".join(
+                    part.get("text", "") if isinstance(part, dict) else str(part)
+                    for part in content
+                )
+            if not isinstance(content, str) or not content.strip():
+                self.note("%s 返回空内容" % purpose)
+                _LOG.warning("chat channel=%s task=%s status=empty elapsed=%.1fs", channel, purpose, time.monotonic() - started)
+                return None
+            _LOG.info("chat channel=%s task=%s status=ok elapsed=%.1fs", channel, purpose, time.monotonic() - started)
+            return content
+        except Exception as exc:
+            self.note("%s 返回结构异常: %s" % (purpose, exc))
+            return None
+
+    def _mark_failed(self, channel: str) -> None:
+        if channel == "vlm":
+            self._vlm_failed = True
+        else:
+            self._llm_failed = True
+
+    def _chat_json(
+        self,
+        messages: List[Dict[str, Any]],
+        model: str,
+        purpose: str,
+        channel: str = "llm",
+    ) -> Optional[Any]:
+        content = self._chat(messages, model, purpose, channel=channel)
+        if content is None:
+            return None
+        parsed = extract_json(content)
+        if parsed is None:
+            # 解析失败时追加一次“只输出 JSON”的纠正提示
+            repair_messages = list(messages) + [
+                {
+                    "role": "user",
+                    "content": "上一条回复无法解析为 JSON。请只输出合法 JSON，不要输出 Markdown 代码块或解释。",
+                }
+            ]
+            repaired = self._chat(
+                repair_messages, model, purpose + "（JSON 修复）", channel=channel
+            )
+            parsed = extract_json(repaired or "")
+        if parsed is None:
+            self.note("%s 返回内容无法解析为 JSON" % purpose)
+        return parsed
+
+    # ------------------------------------------------------------------ 页面分类
+    def classify_page_text(self, prev_text: str, current_text: str, next_text: str) -> Optional[Dict[str, Any]]:
+        if not self.llm_available:
+            return None
+        system = (
+            "你是PDF版面分类器。你会看到同一PDF中上一页、当前页、下一页的文本。"
+            "请只判断“当前页”是否为目录页。目录页特征包括：页首有“目录/目 录/Contents”标题，"
+            "大量由“标题 + 引导点 + 页码”组成的短条目，条目排列密集。"
+        )
+        user = (
+            "上一页文本：\n<<<PREV\n%s\nPREV>>>\n\n"
+            "当前页文本：\n<<<CURRENT\n%s\nCURRENT>>>\n\n"
+            "下一页文本：\n<<<NEXT\n%s\nNEXT>>>\n\n"
+            "只输出 JSON：{\"type\":\"toc\"或\"non_toc\",\"score\":0到1的置信度,\"reason\":\"简短理由\"}"
+        ) % (prev_text, current_text, next_text)
+        result = self._chat_json(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            self.config.llm_model,
+            "页面文本分类",
+        )
+        return self._normalize_page_result(result)
+
+    def classify_page_image(self, image_png: bytes) -> Optional[Dict[str, Any]]:
+        if not self.vlm_available or not image_png:
+            return None
+        prompt = (
+            "你是文档版面分析专家。请判断这张PDF页面是否为目录页。"
+            "目录页通常有“目录/Contents”标题、密集的条目、引导点和右侧页码。"
+            "只输出 JSON：{\"type\":\"toc\"或\"non_toc\",\"score\":0到1的置信度,\"reason\":\"简短理由\"}"
+        )
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "data:image/png;base64,%s"
+                            % base64.b64encode(image_png).decode("ascii")
+                        },
+                    },
+                ],
+            }
+        ]
+        result = self._chat_json(messages, self.config.vlm_model, "页面图像分类", channel="vlm")
+        return self._normalize_page_result(result)
+
+    def _normalize_page_result(self, result: Any) -> Optional[Dict[str, Any]]:
+        if isinstance(result, list) and result:
+            result = result[0]
+        if not isinstance(result, dict):
+            return None
+        page_type = normalize_page_type(result.get("type") or result.get("page_type"))
+        if page_type is None:
+            return None
+        return {
+            "type": page_type,
+            "score": _to_score(result.get("score", result.get("confidence"))),
+            "reason": str(result.get("reason") or ""),
+        }
+
+    # ------------------------------------------------------------------ 目录抽取
+    def extract_toc_text(self, toc_text: str) -> Optional[Any]:
+        if not self.llm_available:
+            return None
+        system = (
+            "你是目录结构抽取器。请从目录页文本中抽取所有标题项，恢复层级关系。"
+            "标题后可能有引导点和页码；页码是印刷页码。"
+        )
+        user = (
+            "目录页文本：\n<<<TOC\n%s\nTOC>>>\n\n"
+            "只输出 JSON：{\"items\":[{\"title\":\"标题\",\"level\":1,\"page\":6}]}。"
+            "level 从 1 开始，1 为最高层；page 为目录中标注的页码，没有则填 null。"
+            "不要合并或改写标题文本，不要遗漏条目。"
+        ) % toc_text
+        return self._chat_json(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            self.config.llm_model,
+            "目录文本抽取",
+        )
+
+    def extract_toc_images(self, images: List[bytes]) -> Optional[Any]:
+        if not self.vlm_available or not images:
+            return None
+        prompt = (
+            "你是目录结构抽取器。下面按顺序给出目录页图像。请抽取所有标题项，恢复层级关系。"
+            "只输出 JSON：{\"items\":[{\"title\":\"标题\",\"level\":1,\"page\":6}]}。"
+            "level 从 1 开始，1 为最高层；page 为目录中标注的页码，没有则填 null。"
+        )
+        content: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
+        for image in images:
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:image/png;base64,%s"
+                        % base64.b64encode(image).decode("ascii")
+                    },
+                }
+            )
+        messages = [{"role": "user", "content": content}]
+        return self._chat_json(messages, self.config.vlm_model, "目录图像抽取", channel="vlm")
+
+    def merge_toc(self, text_result: Any, image_result: Any) -> Optional[Any]:
+        if not self.llm_available:
+            return None
+        system = (
+            "你是目录结构融合器。你会收到同一份目录的两份抽取结果：一份来自文本，一份来自页面图像。"
+            "请融合为一份更完整、层级更合理的目录，补全缺失条目和页码，纠正 OCR/排版误差。"
+        )
+        user = (
+            "文本抽取结果：\n%s\n\n图像抽取结果：\n%s\n\n"
+            "只输出 JSON：{\"items\":[{\"title\":\"标题\",\"level\":1,\"page\":6}]}。"
+        ) % (
+            json.dumps(text_result, ensure_ascii=False),
+            json.dumps(image_result, ensure_ascii=False),
+        )
+        return self._chat_json(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            self.config.llm_model,
+            "目录融合",
+        )
+
+    # ------------------------------------------------------------------ Embedding
+    def embed(self, texts: List[str]) -> Optional[List[List[float]]]:
+        if not self.embedding_available:
+            return None
+        missing = [text for text in texts if text not in self._embedding_cache]
+        batch_size = max(1, int(self.config.embedding_batch_size))
+        _LOG.info(
+            "embedding start input=%d uncached=%d batch_size=%d model=%s",
+            len(texts), len(missing), batch_size, self.config.embedding_model,
+        )
+        try:
+            for start in range(0, len(missing), batch_size):
+                batch = missing[start : start + batch_size]
+                if not batch:
+                    continue
+                self.calls["embedding"] += 1
+                payload = {"model": self.config.embedding_model, "input": batch}
+                data = self._post(self._embedding_url(), payload)
+                items = data.get("data")
+                if not isinstance(items, list) or len(items) != len(batch):
+                    raise ValueError("Embedding 返回数量与输入不一致")
+                for text, item in zip(batch, items):
+                    vector = item.get("embedding") if isinstance(item, dict) else None
+                    if not isinstance(vector, list):
+                        raise ValueError("Embedding 向量格式非法")
+                    self._embedding_cache[text] = [float(v) for v in vector]
+                dimension = len(self._embedding_cache[batch[0]]) if batch else 0
+                _LOG.info(
+                    "embedding batch=%d/%d items=%d dimensions=%d status=ok",
+                    start // batch_size + 1,
+                    (len(missing) + batch_size - 1) // batch_size,
+                    len(batch), dimension,
+                )
+        except Exception as exc:
+            _LOG.exception("embedding request failed after %d cached texts", len(self._embedding_cache))
+            self.note("Embedding 调用失败，语义相似度使用字符 n-gram 降级: %s" % exc)
+            self._embedding_failed = True
+            return None
+        return [self._embedding_cache[text] for text in texts]

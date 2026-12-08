@@ -1,0 +1,235 @@
+"""运行配置。
+
+所有参数均可通过 ``Config`` 直接传入、JSON 配置文件或 ``PDFBP_*`` 环境变量覆盖。
+优先级：命令行/显式参数 > 环境变量 > JSON 配置 > 默认值。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, fields
+from typing import Any, Dict, Optional
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "y", "on", "是"}
+
+
+def _as_int(value: Any) -> int:
+    return int(str(value).strip())
+
+
+def _as_float(value: Any) -> float:
+    return float(str(value).strip())
+
+
+_ENV_MAP = {
+    "PDFBP_INPUT": ("input_path", str),
+    "PDFBP_OUTPUT": ("output_path", str),
+    "PDFBP_PDF": ("pdf_path", str),
+    "PDFBP_FORMAT": ("format", str),
+    "PDFBP_OFFLINE": ("offline", _as_bool),
+    "PDFBP_DOCUMENT_TITLE": ("document_title", str),
+    "PDFBP_LLM_BASE_URL": ("llm_base_url", str),
+    "PDFBP_LLM_API_KEY": ("llm_api_key", str),
+    "PDFBP_MINERU_API_TOKEN": ("mineru_api_token", str),
+    "PDFBP_LLM_MODEL": ("llm_model", str),
+    "PDFBP_VLM_MODEL": ("vlm_model", str),
+    "PDFBP_EMBEDDING_MODEL": ("embedding_model", str),
+    "PDFBP_EMBEDDING_BATCH_SIZE": ("embedding_batch_size", _as_int),
+    "PDFBP_LLM_TIMEOUT": ("llm_timeout", _as_float),
+    "PDFBP_LLM_TEMPERATURE": ("llm_temperature", _as_float),
+    "PDFBP_IMAGES_DIR": ("images_dir", str),
+    "PDFBP_ENABLE_LLM": ("enable_llm", _as_bool),
+    "PDFBP_ENABLE_VLM": ("enable_vlm", _as_bool),
+    "PDFBP_ENABLE_EMBEDDINGS": ("enable_embeddings", _as_bool),
+    "PDFBP_TOC_DENSITY_THRESHOLD": ("toc_density_threshold", _as_float),
+    "PDFBP_TOC_CONTINUITY_GAP": ("toc_continuity_gap", _as_int),
+    "PDFBP_TOC_MIN_CONFIDENCE": ("toc_min_confidence", _as_float),
+    "PDFBP_PAGE_HEURISTIC_THRESHOLD": ("page_heuristic_threshold", _as_float),
+    "PDFBP_ALPHA": ("alpha", _as_float),
+    "PDFBP_BETA": ("beta", _as_float),
+    "PDFBP_STRONG_THRESHOLD": ("strong_threshold", _as_float),
+    "PDFBP_WEAK_THRESHOLD": ("weak_threshold", _as_float),
+    "PDFBP_MAX_LOOKAHEAD": ("max_lookahead", _as_int),
+    "PDFBP_RENDER_DPI": ("render_dpi", _as_int),
+    "PDFBP_MAX_PAGE_CHARS": ("max_page_chars", _as_int),
+    "PDFBP_MAX_LLM_PAGES": ("max_llm_pages", _as_int),
+    "PDFBP_REFINE_LEVELS": ("refine_levels", _as_bool),
+    "PDFBP_CATALOG_GAP_FILL": ("catalog_gap_fill", _as_bool),
+    "PDFBP_EXPAND_TITLE_CANDIDATES": ("expand_title_candidates", _as_bool),
+    "PDFBP_INCLUDE_NOISE": ("include_noise", _as_bool),
+    "PDFBP_INCLUDE_BBOX": ("include_bbox", _as_bool),
+}
+
+
+@dataclass
+class Config:
+    """流水线配置。
+
+    Attributes:
+        input_path: MinerU v2 ``content_list`` JSON 路径。
+        output_path: 结构化 JSON 输出路径。
+        pdf_path: 原始 PDF 路径；为空时自动在输入目录查找 ``*_origin.pdf``。
+        format: ``auto`` / ``v2``。
+        offline: 为 True 时强制走规则与本地相似度降级路径，不发起任何网络请求。
+        document_title: 输出根节点标题；为空时从首页标题或 PDF 文件名推断。
+        include_noise: 是否把页眉、页脚、页码当作正文内容参与回填。
+        include_bbox: 输出内容块时是否携带 bbox。
+        max_page_chars: 送入 LLM 的单页文本上限。
+        render_dpi: PDF 转图片的 DPI。
+        images_dir: 可选，保存渲染出的页面图片，便于排查 VLM 输入。
+        llm_base_url: OpenAI 兼容接口根地址，例如 ``https://api.openai.com/v1``。
+        llm_api_key: 接口密钥；为空则自动降级。
+        llm_model: 语言模型名，用于页面分类、目录抽取、目录融合。
+        vlm_model: 视觉语言模型名，用于页面分类与目录图像抽取。
+        embedding_model: Embedding 模型名，用于语义相似度；为空时使用字符 n-gram 降级。
+        embedding_batch_size: 单次 Embedding 请求的最大文本数，默认 25。
+        llm_timeout: 单次模型调用超时（秒）。
+        llm_temperature: 采样温度。
+        enable_llm: 是否允许调用语言模型。
+        enable_vlm: 是否允许调用视觉语言模型。
+        enable_embeddings: 是否允许调用 Embedding 模型。
+        toc_density_threshold: 交集密度阈值。
+        toc_continuity_gap: 连续页码允许的最大间隔（1 表示相邻页）。
+        toc_min_confidence: 参与融合的目录页最低置信度。
+        page_heuristic_threshold: 离线页面分类判定为目录页的分数阈值。
+        alpha: 语义相似度权重。
+        beta: 文本相似度权重。
+        strong_threshold: 强匹配融合相似度阈值。
+        weak_threshold: 弱匹配融合相似度阈值。
+        max_lookahead: 强匹配单次最多前向检查的正文标题数，0 表示不限制。
+        refine_levels: 是否用匹配到的正文标题 level 修正目录节点层级。
+        catalog_gap_fill: 是否把未匹配正文标题补入原目录相邻节点之间，默认开启。
+        expand_title_candidates: 是否把无 text_level 的短行标题（卷/章/附录等）纳入正文标题候选，默认开启。
+        max_llm_pages: 页面分类最多调用 LLM 的页数，0 表示全部。
+    """
+
+    input_path: str = ""
+    output_path: str = "output/structured.json"
+    pdf_path: Optional[str] = None
+    format: str = "auto"
+    offline: bool = False
+    document_title: Optional[str] = None
+
+    include_noise: bool = False
+    include_bbox: bool = False
+    max_page_chars: int = 4000
+    render_dpi: int = 120
+    images_dir: Optional[str] = None
+
+    llm_base_url: str = ""
+    llm_api_key: str = ""
+    mineru_api_token: str = ""
+    llm_model: str = ""
+    vlm_model: str = ""
+    embedding_model: str = ""
+    embedding_batch_size: int = 25
+    llm_timeout: float = 90.0
+    llm_temperature: float = 0.0
+    enable_llm: bool = True
+    enable_vlm: bool = True
+    enable_embeddings: bool = True
+
+    toc_density_threshold: float = 0.6
+    toc_continuity_gap: int = 1
+    toc_min_confidence: float = 0.0
+    page_heuristic_threshold: float = 0.5
+
+    alpha: float = 0.6
+    beta: float = 0.4
+    strong_threshold: float = 0.68
+    weak_threshold: float = 0.45
+    max_lookahead: int = 0
+
+    refine_levels: bool = True
+    catalog_gap_fill: bool = True
+    expand_title_candidates: bool = True
+    max_llm_pages: int = 0
+
+    # ------------------------------------------------------------------ 能力判断
+    @property
+    def llm_ready(self) -> bool:
+        return bool(
+            not self.offline
+            and self.enable_llm
+            and self.llm_base_url
+            and self.llm_api_key
+            and self.llm_model
+        )
+
+    @property
+    def vlm_ready(self) -> bool:
+        return bool(self.llm_ready and self.enable_vlm and self.vlm_model)
+
+    @property
+    def embedding_ready(self) -> bool:
+        return bool(
+            not self.offline
+            and self.enable_embeddings
+            and self.llm_base_url
+            and self.llm_api_key
+            and self.embedding_model
+        )
+
+    # ------------------------------------------------------------------ 加载
+    @classmethod
+    def load(
+        cls,
+        config_path: Optional[str] = None,
+        overrides: Optional[Dict[str, Any]] = None,
+    ) -> "Config":
+        data: Dict[str, Any] = {}
+        if config_path:
+            with open(config_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if not isinstance(loaded, dict):
+                raise ValueError("配置文件顶层必须是 JSON 对象")
+            data.update(loaded)
+
+        known = {item.name for item in fields(cls)}
+        unknown = sorted(set(data) - known)
+        if unknown:
+            raise ValueError("未知配置项: %s" % ", ".join(unknown))
+
+        cfg = cls(**data)
+        cfg.apply_env()
+        if overrides:
+            for key, value in overrides.items():
+                if value is not None and key in known:
+                    setattr(cfg, key, value)
+        cfg.normalize()
+        return cfg
+
+    def apply_env(self) -> None:
+        for env_name, (attr, caster) in _ENV_MAP.items():
+            if env_name not in os.environ:
+                continue
+            raw = os.environ[env_name]
+            if raw == "":
+                continue
+            try:
+                setattr(self, attr, caster(raw))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("环境变量 %s 取值非法: %r" % (env_name, raw)) from exc
+
+    def normalize(self) -> None:
+        self.format = (self.format or "auto").lower()
+        if self.format not in {"auto", "v2"}:
+            raise ValueError("本项目仅支持 MinerU v2：format 必须是 auto 或 v2")
+        if self.alpha < 0 or self.beta < 0 or self.alpha + self.beta <= 0:
+            raise ValueError("alpha/beta 必须为非负且不能同时为 0")
+        total = self.alpha + self.beta
+        self.alpha = self.alpha / total
+        self.beta = self.beta / total
+        if self.toc_continuity_gap < 0:
+            self.toc_continuity_gap = 0
+        if self.render_dpi <= 0:
+            self.render_dpi = 120
+        if self.max_page_chars <= 0:
+            self.max_page_chars = 4000
+        if self.embedding_batch_size <= 0:
+            self.embedding_batch_size = 25
