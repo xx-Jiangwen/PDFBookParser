@@ -103,6 +103,8 @@ class PageTypeResult:
     vlm_score: Optional[float] = None
     final_type: str = PAGE_NON_TOC
     reason: str = ""
+    llm_reason: str = ""
+    vlm_reason: str = ""
     degraded: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -114,6 +116,9 @@ class PageTypeResult:
             "vlm_score": self.vlm_score,
             "final_type": self.final_type,
             "reason": self.reason,
+            "llm_reason": self.llm_reason,
+            "vlm_reason": self.vlm_reason,
+            "degraded": list(self.degraded),
         }
 
 

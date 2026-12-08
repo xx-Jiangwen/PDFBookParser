@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import logging
+from collections import Counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .config import Config
@@ -218,6 +219,26 @@ def _fill_pages(items: List[TocItem], fallback: List[TocItem]) -> None:
                 item.page_idx = counterpart.page_idx
 
 
+def _deduplicate_chunk_boundary(
+    previous: Sequence[TocItem], current: Sequence[TocItem], boundary_size: int = 5
+) -> Tuple[List[TocItem], List[Dict[str, Any]]]:
+    """Remove only matching, page-numbered entries at adjacent chunk edges."""
+    previous_keys = {
+        (normalize_title(item.title), item.page_no)
+        for item in previous[-boundary_size:]
+        if item.page_no is not None
+    }
+    kept: List[TocItem] = []
+    removed: List[Dict[str, Any]] = []
+    for index, item in enumerate(current):
+        key = (normalize_title(item.title), item.page_no)
+        if index < boundary_size and item.page_no is not None and key in previous_keys:
+            removed.append(item.to_dict())
+        else:
+            kept.append(item)
+    return kept, removed
+
+
 def items_to_tree(items: Sequence[TocItem], root_title: str = "__root__") -> TocNode:
     """把扁平目录项按 level 组装为树；异常层级自动夹逼。"""
     root = TocNode(title=root_title, level=0)
@@ -279,28 +300,76 @@ class TocBuilder:
         fallback_items = parse_toc_text(toc_text)
 
         chunk_n = max(1, int(self.config.toc_chunk_pages))
-        chunks = [toc_pages[i:i+chunk_n] for i in range(0,len(toc_pages),chunk_n)] or [[]]
+        chunks = [
+            toc_pages[start : start + chunk_n]
+            for start in range(0, len(toc_pages), chunk_n)
+        ] or [[]]
         all_items: List[TocItem] = []
+        previous_chunk_items: List[TocItem] = []
         chunk_details=[]
-        for chunk in chunks:
+        dedupe=[]
+        for chunk_number, chunk in enumerate(chunks):
             text = "\n".join(p.full_text() for p in chunk)
             fallback = parse_toc_text(text)
-            context = [{"title":i.title,"level":i.level,"page":i.page_no} for i in all_items[-5:]]
-            text_raw = self.gateway.extract_toc_text(text, context) if self.gateway.llm_available else None
-            chunk_images=[entry for entry in images if any(p.page_idx==entry[0] for p in chunk)]
+            context = [
+                {"title": item.title, "level": item.level, "page": item.page_no}
+                for item in all_items[-5:]
+            ]
+            chunk_pages = [page.page_idx + 1 for page in chunk]
+            text_raw = (
+                self.gateway.extract_toc_text(text, context, pages=chunk_pages)
+                if self.gateway.llm_available
+                else None
+            )
+            chunk_images = [
+                entry for entry in images
+                if any(page.page_idx == entry[0] for page in chunk)
+            ]
             image_raw = self.gateway.extract_toc_images(chunk_images) if chunk_images else None
-            text_items=_normalize_items(text_raw,"llm"); image_items=_normalize_items(image_raw,"vlm")
-            merged_raw=self.gateway.merge_toc(text_raw,image_raw) if text_items and image_items and self.gateway.llm_available else None
-            merged=_normalize_items(merged_raw,"merged")
-            combined=merged or (_merge_fallback(text_items,image_items) if text_items and image_items else text_items or image_items or fallback)
-            _fill_pages(combined,fallback)
-            chunk_details.append({"pages":[p.page_idx for p in chunk],"context":context,"text_items":[i.to_dict() for i in text_items],"vlm_items":[i.to_dict() for i in image_items],"merged_items":[i.to_dict() for i in combined],"fallback_items":[i.to_dict() for i in fallback]})
-            all_items.extend(combined)
-        dedupe=[]; items=[]; seen=set()
-        for item in all_items:
-            key=(normalize_title(item.title),item.page_no)
-            if key in seen: dedupe.append(item.to_dict()); continue
-            seen.add(key); items.append(item)
+            text_items = _normalize_items(text_raw, "llm")
+            image_items = _normalize_items(image_raw, "vlm")
+            merged_raw = None
+            if text_items and image_items and self.gateway.llm_available:
+                merged_raw = self.gateway.merge_toc(text_raw, image_raw, pages=chunk_pages)
+            merged = _normalize_items(merged_raw, "merged")
+            if merged:
+                combined = merged
+                fusion_source = "llm+vlm+merge"
+            elif text_items and image_items:
+                combined = _merge_fallback(text_items, image_items)
+                fusion_source = "llm+vlm+heuristic_merge"
+            elif text_items:
+                combined = text_items
+                fusion_source = "llm"
+            elif image_items:
+                combined = image_items
+                fusion_source = "vlm"
+            else:
+                combined = fallback
+                fusion_source = "fallback"
+            _fill_pages(combined, fallback)
+            filtered = combined
+            if chunk_number:
+                filtered, removed = _deduplicate_chunk_boundary(previous_chunk_items, combined, 5)
+                for item in removed:
+                    dedupe.append({
+                        "item": item,
+                        "previous_chunk": chunk_number - 1,
+                        "current_chunk": chunk_number,
+                    })
+            chunk_details.append({
+                "pages": [p.page_idx for p in chunk],
+                "pdf_pages": [p.page_idx + 1 for p in chunk],
+                "context": context,
+                "text_items": [i.to_dict() for i in text_items],
+                "vlm_items": [i.to_dict() for i in image_items],
+                "merged_items": [i.to_dict() for i in filtered],
+                "fallback_items": [i.to_dict() for i in fallback],
+                "fusion_source": fusion_source,
+            })
+            previous_chunk_items = combined
+            all_items.extend(filtered)
+        items = all_items
         fallback_items = parse_toc_text(toc_text)
         text_items = [item for d in chunk_details for item in _normalize_items(d["text_items"], "llm")]
         image_items = [item for d in chunk_details for item in _normalize_items(d["vlm_items"], "vlm")]
@@ -308,7 +377,19 @@ class TocBuilder:
 
         source = "chunked" if any(d["text_items"] or d["vlm_items"] for d in chunk_details) else "fallback"
         if source == "fallback":
-            items = fallback_items
+            duplicate_counts = Counter(
+                (normalize_title(entry["item"]["title"]), entry["item"].get("page_no"))
+                for entry in dedupe
+            )
+            retained_counts = Counter()
+            items = []
+            for item in fallback_items:
+                key = (normalize_title(item.title), item.page_no)
+                if item.page_no is not None and retained_counts[key] >= 1 and duplicate_counts[key] > 0:
+                    duplicate_counts[key] -= 1
+                    continue
+                retained_counts[key] += 1
+                items.append(item)
 
         root = items_to_tree(items)
         meta = {

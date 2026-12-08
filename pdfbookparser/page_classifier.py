@@ -168,84 +168,69 @@ class PageClassifier:
             score, signals = heuristic_page_score(page)
             heuristic_scores[page.page_idx] = (score, signals)
 
-        # 1) LLM：上一页 / 当前页 / 下一页
-        llm_enabled = self.gateway.llm_available
-        scan_n = min(len(pages), self.config.toc_scan_pages or max(50, int(len(pages) * .15 + .999)))
-        llm_idxs = list(range(scan_n))
-        if self.config.max_llm_pages > 0:
-            llm_idxs = llm_idxs[:self.config.max_llm_pages]
-        batch_size = max(1, self.config.llm_page_batch_size)
-        batches = [llm_idxs[i:i + batch_size] for i in range(0, len(llm_idxs), batch_size)]
-        def run_batch(indices):
-            entries = [{"page": i + 1, "text": pages[i].full_text(self.config.max_page_chars),
-                "prev": pages[i-1].full_text(600) if i else "",
-                "next": pages[i+1].full_text(600) if i+1 < len(pages) else ""} for i in indices]
-            entries = [e for e in entries if e["text"].strip()]
-            if batch_size == 1:
-                output=[]
-                for e in entries:
-                    pred=self.gateway.classify_page_text(e["prev"],e["text"],e["next"])
-                    if pred: output.append(dict(pred,page=e["page"]))
-                return indices, output
-            return indices, self.gateway.classify_page_text_batch(entries) or []
-        if llm_enabled:
-            with ThreadPoolExecutor(max_workers=max(1, self.config.max_concurrency)) as pool:
-                for future in as_completed([pool.submit(run_batch, b) for b in batches]):
-                    indices, raw = future.result()
-                    got = {}
-                    if isinstance(raw, list):
-                        for rec in raw:
-                            if isinstance(rec, dict):
-                                try: idx = int(rec.get("page")) - 1
-                                except (TypeError, ValueError): continue
-                                pred = self.gateway._normalize_page_result(rec)
-                                if idx in indices and pred: got[idx] = pred
-                    for idx in indices:
-                        if idx in got:
-                            results[idx].llm_type=got[idx]["type"]; results[idx].llm_score=got[idx]["score"]; results[idx].reason=got[idx].get("reason","")
-                        else: results[idx].degraded.append("llm_missing_or_invalid_batch_result")
-        found_toc = any(r.llm_type == PAGE_TOC for r in results[:scan_n])
-        tail_idxs = list(range(max(scan_n, len(pages)-scan_n), len(pages))) if self.config.toc_scan_tail and not found_toc else []
-        for idx in tail_idxs:
-            if llm_enabled:
-                pred=self.gateway.classify_page_text(pages[idx-1].full_text(600) if idx else "", pages[idx].full_text(self.config.max_page_chars), pages[idx+1].full_text(600) if idx+1<len(pages) else "")
-                if pred: results[idx].llm_type=pred["type"];results[idx].llm_score=pred["score"];results[idx].reason=pred.get("reason","")
-
-        # 2) VLM：页面图像
-        scan_idxs = set(llm_idxs + tail_idxs)
-        candidates = {i for i in scan_idxs if heuristic_scores[i][0] >= self.config.toc_candidate_threshold or results[i].llm_type == PAGE_TOC}
-        candidates.update(j for i in list(candidates) for j in range(max(0,i-2),min(len(pages),i+3)))
-        for i in scan_idxs - candidates:
-            results[i].degraded.append("vlm_not_candidate")
-        if self.gateway.vlm_available and self.renderer and self.renderer.available:
-            def classify_image(idx):
-                image = self.renderer.render(idx)
-                return idx, self.gateway.classify_page_image(image) if image else None
-            with ThreadPoolExecutor(max_workers=max(1,self.config.max_concurrency)) as pool:
-                futures=[pool.submit(classify_image,i) for i in sorted(candidates)]
-                for future in as_completed(futures):
-                    idx,pred=future.result()
-                    if pred:
-                        results[idx].vlm_type=pred["type"]; results[idx].vlm_score=pred["score"]
-
-        # 3) 缺失通道的降级：使用启发式结果补齐，保证融合仍可运行
+        automatic_scan_n = max(50, int(len(pages) * 0.15 + 0.999))
+        scan_n = min(len(pages), self.config.toc_scan_pages or automatic_scan_n)
+        head_indices = list(range(scan_n))
+        head_llm = head_indices[: self.config.max_llm_pages] if self.config.max_llm_pages > 0 else head_indices
+        batch_ids: Dict[int, int] = {}
+        vlm_batch_ids: Dict[int, int] = {}
+        vlm_candidates: Set[int] = set()
+        head_chosen, head_details = self._classify_range(
+            pages,
+            results,
+            heuristic_scores,
+            head_indices,
+            head_llm,
+            batch_ids,
+            vlm_batch_ids,
+            vlm_candidates,
+        )
+        tail_indices: List[int] = []
+        tail_details = None
+        tail_chosen: List[int] = []
+        if not head_chosen and self.config.toc_scan_tail and scan_n < len(pages):
+            tail_indices = list(range(max(scan_n, len(pages) - scan_n), len(pages)))
+            tail_llm_indices = tail_indices
+            if self.config.max_llm_pages > 0:
+                remaining_llm = max(0, self.config.max_llm_pages - len(head_llm))
+                tail_llm_indices = tail_indices[:remaining_llm]
+            tail_chosen, tail_details = self._classify_range(
+                pages,
+                results,
+                heuristic_scores,
+                tail_indices,
+                tail_llm_indices,
+                batch_ids,
+                vlm_batch_ids,
+                vlm_candidates,
+            )
+        toc_pages = set(head_chosen or tail_chosen)
+        fusion_details = {
+            "head": head_details,
+            "tail": tail_details,
+            "selected_range": "head" if head_chosen else ("tail" if tail_indices else "none"),
+            "chosen": sorted(toc_pages),
+            "mode": head_details.get("mode") if head_chosen else ((tail_details or {}).get("mode", "none")),
+        }
+        scanned = set(head_indices) | set(tail_indices)
+        if tail_indices:
+            tail_reason = "head_fusion_empty"
+        elif head_chosen:
+            tail_reason = "head_fusion_found_toc"
+        elif not self.config.toc_scan_tail:
+            tail_reason = "tail_scan_disabled"
+        else:
+            tail_reason = "head_scan_covers_document"
         for page in pages:
             item = results[page.page_idx]
-            score, signals = heuristic_scores[page.page_idx]
-            heuristic_type = PAGE_TOC if score >= self.config.page_heuristic_threshold else PAGE_NON_TOC
-            if item.llm_type is None:
-                item.llm_type = heuristic_type
-                item.llm_score = round(score, 4)
-                item.degraded.append("llm_heuristic")
-            if item.vlm_type is None:
-                # 视觉通道离线时用文本启发式近似，置信度略低
-                item.vlm_type = heuristic_type
-                item.vlm_score = round(score * 0.9, 4)
-                item.degraded.append("vlm_text_heuristic")
-            if not item.reason:
-                item.reason = "heuristic:%s" % signals
-
-        toc_pages, fusion_details = fuse_toc_pages(results, self.config)
+            if page.page_idx not in scanned:
+                item.llm_type = PAGE_NON_TOC
+                item.vlm_type = PAGE_NON_TOC
+                item.final_type = PAGE_NON_TOC
+                item.reason = "out_of_scan_range"
+                item.degraded.append("out_of_scan_range")
+            else:
+                item.final_type = PAGE_TOC if item.page_idx in toc_pages else PAGE_NON_TOC
         for item in results:
             item.final_type = PAGE_TOC if item.page_idx in toc_pages else PAGE_NON_TOC
             _LOG.info(
@@ -283,7 +268,190 @@ class PageClassifier:
                 }
                 for page_idx, value in heuristic_scores.items()
             },
-            "scan_head_pages": scan_n, "scan_tail_pages": tail_idxs,
-            "vlm_candidates": sorted(candidates) if self.gateway.vlm_available and self.renderer and self.renderer.available else [],
+            "scan_head_pages": scan_n,
+            "scan_tail_pages": tail_indices,
+            "scanned_pages": sorted(scanned),
+            "scanned_pdf_pages": [index + 1 for index in sorted(scanned)],
+            "scan_tail_pdf_pages": [index + 1 for index in tail_indices],
+            "vlm_candidates": sorted(vlm_candidates),
+            "vlm_candidate_pdf_pages": [index + 1 for index in sorted(vlm_candidates)],
+            "toc_pages": sorted(toc_pages),
+            "toc_pdf_pages": [index + 1 for index in sorted(toc_pages)],
+            "llm_batch_ids": {str(index): batch for index, batch in batch_ids.items()},
+            "vlm_batch_ids": {str(index): batch for index, batch in vlm_batch_ids.items()},
+            "scan_tail_reason": tail_reason,
         }
         return results, meta
+
+    def _classify_range(
+        self,
+        pages: List[PageData],
+        results: List[PageTypeResult],
+        heuristic_scores: Dict[int, Tuple[float, Dict[str, object]]],
+        indices: List[int],
+        llm_indices: List[int],
+        batch_ids: Dict[int, int],
+        vlm_batch_ids: Dict[int, int],
+        vlm_candidates: Set[int],
+    ) -> Tuple[List[int], Dict[str, object]]:
+        batch_size = max(1, self.config.llm_page_batch_size)
+        batches = [llm_indices[start:start + batch_size] for start in range(0, len(llm_indices), batch_size)]
+        predictions = {}
+
+        def classify_batch(batch_number, batch):
+            entries = []
+            for index in batch:
+                batch_ids[index] = batch_number
+                entries.append({
+                    "page": index + 1,
+                    "text": pages[index].full_text(self.config.max_page_chars),
+                    "prev": pages[index - 1].full_text(600) if index else "",
+                    "next": pages[index + 1].full_text(600) if index + 1 < len(pages) else "",
+                })
+            entries = [entry for entry in entries if entry["text"].strip()]
+            if not self.gateway.llm_available or not entries:
+                return batch, []
+            if batch_size == 1:
+                entry = entries[0]
+                prediction = self.gateway.classify_page_text(
+                    entry["prev"],
+                    entry["text"],
+                    entry["next"],
+                    page=entry["page"],
+                )
+                return batch, [{"page": entry["page"], **prediction}] if prediction else []
+            return batch, self.gateway.classify_page_text_batch(entries) or []
+
+        if self.gateway.llm_available and batches:
+            with ThreadPoolExecutor(max_workers=max(1, self.config.max_concurrency)) as pool:
+                futures = [pool.submit(classify_batch, number, batch) for number, batch in enumerate(batches, 1)]
+                for future in as_completed(futures):
+                    batch, records = future.result()
+                    if not isinstance(records, list):
+                        records = []
+                    for record in records:
+                        if not isinstance(record, dict):
+                            continue
+                        try:
+                            index = int(record.get("page")) - 1
+                        except (TypeError, ValueError):
+                            continue
+                        if index not in batch:
+                            continue
+                        prediction = self.gateway._normalize_page_result(record)
+                        if prediction:
+                            predictions[index] = prediction
+
+        for index in llm_indices:
+            if index in predictions:
+                self._apply_prediction(results[index], predictions[index], "llm")
+                continue
+            if self.gateway.llm_available:
+                previous = pages[index - 1].full_text(600) if index else ""
+                following = pages[index + 1].full_text(600) if index + 1 < len(pages) else ""
+                retry = self.gateway.classify_page_text(
+                    previous,
+                    pages[index].full_text(self.config.max_page_chars),
+                    following,
+                    page=index + 1,
+                )
+                if retry:
+                    self._apply_prediction(results[index], retry, "llm")
+                else:
+                    results[index].degraded.append("llm_batch_missing_retry_failed")
+
+        seeds = {
+            index for index in indices
+            if heuristic_scores[index][0] >= self.config.toc_candidate_threshold
+            or results[index].llm_type == PAGE_TOC
+        }
+        candidates = set()
+        if indices:
+            for index in seeds:
+                start = max(min(indices), index - 2)
+                end = min(max(indices) + 1, index + 3)
+                candidates.update(range(start, end))
+        vlm_candidates.update(candidates)
+        for index in set(indices) - candidates:
+            results[index].degraded.append("vlm_not_candidate")
+
+        image_batches = []
+        if self.gateway.vlm_available and self.renderer and self.renderer.available:
+            candidate_list = sorted(candidates)
+            image_size = max(1, self.config.vlm_page_batch_size)
+            image_batches = [
+                candidate_list[start : start + image_size]
+                for start in range(0, len(candidate_list), image_size)
+            ]
+
+            def classify_images(batch):
+                entries = []
+                for index in batch:
+                    image = self.renderer.render(index)
+                    if image:
+                        entries.append({"page": index + 1, "image": image})
+                return batch, self.gateway.classify_page_images_batch(entries) if entries else []
+
+            image_predictions = {}
+            with ThreadPoolExecutor(max_workers=max(1, self.config.max_concurrency)) as pool:
+                futures = []
+                for batch_number, batch in enumerate(image_batches, 1):
+                    for index in batch:
+                        vlm_batch_ids[index] = batch_number
+                    futures.append(pool.submit(classify_images, batch))
+                for future in as_completed(futures):
+                    batch, records = future.result()
+                    if not isinstance(records, list):
+                        records = []
+                    for record in records:
+                        if not isinstance(record, dict):
+                            continue
+                        try:
+                            index = int(record.get("page")) - 1
+                        except (TypeError, ValueError):
+                            continue
+                        if index not in batch:
+                            continue
+                        prediction = self.gateway._normalize_page_result(record)
+                        if prediction:
+                            image_predictions[index] = prediction
+            for index in candidates:
+                if index not in image_predictions:
+                    image = self.renderer.render(index)
+                    retry = self.gateway.classify_page_image(image, page=index + 1) if image else None
+                    if retry:
+                        image_predictions[index] = retry
+                    else:
+                        results[index].degraded.append("vlm_batch_missing_retry_failed")
+            for index, prediction in image_predictions.items():
+                self._apply_prediction(results[index], prediction, "vlm")
+
+        for index in indices:
+            item = results[index]
+            score, signals = heuristic_scores[index]
+            fallback_type = PAGE_TOC if score >= self.config.page_heuristic_threshold else PAGE_NON_TOC
+            if item.llm_type is None:
+                item.llm_type = fallback_type
+                item.llm_score = round(score, 4)
+                item.degraded.append("llm_heuristic")
+            if item.vlm_type is None:
+                item.vlm_type = fallback_type
+                item.vlm_score = round(score * 0.9, 4)
+                item.degraded.append("vlm_text_heuristic")
+            if not item.reason:
+                item.reason = "heuristic:%s" % signals
+
+        chosen, details = fuse_toc_pages([results[index] for index in indices], self.config)
+        return sorted(chosen), details
+
+    @staticmethod
+    def _apply_prediction(result: PageTypeResult, prediction: Dict[str, object], channel: str) -> None:
+        if channel == "llm":
+            result.llm_type = prediction["type"]
+            result.llm_score = prediction["score"]
+            result.reason = prediction.get("reason", "")
+            result.llm_reason = prediction.get("reason", "")
+        else:
+            result.vlm_type = prediction["type"]
+            result.vlm_score = prediction["score"]
+            result.vlm_reason = prediction.get("reason", "")

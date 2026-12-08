@@ -13,6 +13,7 @@ import time
 import threading
 import datetime
 import re
+import socket
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional
@@ -162,9 +163,8 @@ class ModelGateway:
         model: str,
         purpose: str,
         channel: str = "llm",
+        pages: Optional[List[int]] = None,
     ) -> Optional[str]:
-        with self._lock:
-            self.calls["vlm" if channel == "vlm" else "llm"] += 1
         started = time.monotonic()
         payload = {
             "model": model,
@@ -174,6 +174,8 @@ class ModelGateway:
         retries = max(0, int(getattr(self.config, "llm_max_retries", 2)))
         for attempt in range(retries + 1):
             try:
+                with self._lock:
+                    self.calls["vlm" if channel == "vlm" else "llm"] += 1
                 data = self._post(self._chat_url(), payload)
                 with self._lock:
                     self._channel_errors[channel] = 0
@@ -184,22 +186,42 @@ class ModelGateway:
                     detail = exc.read().decode("utf-8", errors="replace")[:300]
                 except Exception:
                     pass
+                self._record_failure(
+                    messages, model, purpose, channel, pages, attempt,
+                    "HTTP %s %s" % (exc.code, detail),
+                    time.monotonic() - started,
+                )
                 self.note("%s 调用失败(HTTP %s)%s" % (purpose, exc.code, (": " + detail) if detail else ""))
-                _LOG.warning("chat channel=%s task=%s status=http_%s elapsed=%.1fs", channel, purpose, exc.code, time.monotonic() - started)
+                _LOG.warning(
+                    "chat channel=%s task=%s status=http_%s elapsed=%.1fs",
+                    channel, purpose, exc.code, time.monotonic() - started,
+                )
                 if exc.code in (401, 403, 404):
-                    self._mark_failed(channel); return None
+                    self._mark_failed(channel)
+                    return None
                 if exc.code == 429 or exc.code >= 500:
                     if attempt < retries:
-                        time.sleep(min(8, 0.5 * (2 ** attempt))); continue
+                        time.sleep(min(8, 0.5 * (2 ** attempt)))
+                        continue
                 with self._lock:
                     self._channel_errors[channel] += 1
                     if self._channel_errors[channel] >= 3: self._mark_failed(channel)
                 return None
             except Exception as exc:
+                self._record_failure(
+                    messages, model, purpose, channel, pages, attempt,
+                    "%s: %s" % (type(exc).__name__, exc),
+                    time.monotonic() - started,
+                )
                 self.note("%s 调用失败: %s" % (purpose, exc))
-                _LOG.exception("chat channel=%s task=%s status=error elapsed=%.1fs", channel, purpose, time.monotonic() - started)
-                if attempt < retries:
-                    time.sleep(min(8, 0.5 * (2 ** attempt))); continue
+                _LOG.exception(
+                    "chat channel=%s task=%s status=error elapsed=%.1fs",
+                    channel, purpose, time.monotonic() - started,
+                )
+                retryable = isinstance(exc, (TimeoutError, ConnectionError, socket.timeout, urllib.error.URLError))
+                if retryable and attempt < retries:
+                    time.sleep(min(8, 0.5 * (2 ** attempt)))
+                    continue
                 with self._lock:
                     self._channel_errors[channel] += 1
                     if self._channel_errors[channel] >= 3: self._mark_failed(channel)
@@ -215,20 +237,27 @@ class ModelGateway:
                     for part in content
                 )
             if not isinstance(content, str) or not content.strip():
+                self._record_failure(
+                    messages, model, purpose, channel, pages, attempt,
+                    "empty response", time.monotonic() - started,
+                )
                 self.note("%s 返回空内容" % purpose)
-                _LOG.warning("chat channel=%s task=%s status=empty elapsed=%.1fs", channel, purpose, time.monotonic() - started)
+                _LOG.warning(
+                    "chat channel=%s task=%s status=empty elapsed=%.1fs",
+                    channel, purpose, time.monotonic() - started,
+                )
                 return None
-            safe_messages = json.loads(json.dumps(messages, ensure_ascii=False))
-            for msg in safe_messages:
-                if isinstance(msg.get("content"), list):
-                    for part in msg["content"]:
-                        if isinstance(part, dict) and part.get("type") == "image_url":
-                            part["image_url"] = "[图片占位符]"
-            record={"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"channel":channel,"purpose":purpose,"pages":[],"model":model,"prompt":safe_messages,"response":content,"parsed":extract_json(content) is not None,"retries":attempt,"elapsed_seconds":round(time.monotonic()-started,3),"usage":data.get("usage")}
-            with self._lock: self.call_records.append(record)
+            self._record_call(
+                messages, model, purpose, channel, pages, attempt, content,
+                data.get("usage"), elapsed=time.monotonic() - started,
+            )
             _LOG.info("chat channel=%s task=%s status=ok elapsed=%.1fs", channel, purpose, time.monotonic() - started)
             return content
         except Exception as exc:
+            self._record_failure(
+                messages, model, purpose, channel, pages, attempt,
+                "response structure: %s" % exc, time.monotonic() - started,
+            )
             self.note("%s 返回结构异常: %s" % (purpose, exc))
             return None
 
@@ -237,14 +266,60 @@ class ModelGateway:
             if channel == "vlm": self._vlm_failed = True
             else: self._llm_failed = True
 
+    def _record_call(
+        self, messages, model, purpose, channel, pages, retries, response,
+        usage=None, error=None, parsed=None, elapsed=0.0,
+    ):
+        safe_messages = json.loads(json.dumps(messages, ensure_ascii=False))
+        for message in safe_messages:
+            content = message.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        part["image_url"] = "[图片占位符]"
+        record = {
+            "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "channel": channel,
+            "purpose": purpose,
+            "pages": pages or self._pages_from_messages(messages),
+            "model": model,
+            "prompt": safe_messages,
+            "response": (
+                response.replace(self.config.llm_api_key, "[REDACTED]")
+                if response and self.config.llm_api_key else response
+            ),
+            "parsed": parsed if parsed is not None else (extract_json(response) is not None if response else False),
+            "retries": retries,
+            "elapsed_seconds": round(elapsed, 3),
+            "usage": usage,
+        }
+        if error:
+            record["error"] = (
+                error.replace(self.config.llm_api_key, "[REDACTED]")
+                if self.config.llm_api_key else error
+            )
+        elif response and extract_json(response) is None:
+            record["error"] = "JSON parse failure"
+        with self._lock:
+            self.call_records.append(record)
+
+    def _record_failure(self, messages, model, purpose, channel, pages, retries, error, elapsed):
+        self._record_call(messages, model, purpose, channel, pages, retries, None, error=error, elapsed=elapsed)
+
+    @staticmethod
+    def _pages_from_messages(messages: List[Dict[str, Any]]) -> List[int]:
+        text = json.dumps(messages, ensure_ascii=False)
+        return [int(value) for value in re.findall(r"<<<PAGE\s+(\d+)>>>", text)]
+
     def _chat_json(
         self,
         messages: List[Dict[str, Any]],
         model: str,
         purpose: str,
         channel: str = "llm",
+        pages: Optional[List[int]] = None,
     ) -> Optional[Any]:
-        content = self._chat(messages, model, purpose, channel=channel)
+        content = self._chat(messages, model, purpose, channel=channel, pages=pages)
         if content is None:
             return None
         parsed = extract_json(content)
@@ -257,7 +332,7 @@ class ModelGateway:
                 }
             ]
             repaired = self._chat(
-                repair_messages, model, purpose + "（JSON 修复）", channel=channel
+                repair_messages, model, purpose + "（JSON 修复）", channel=channel, pages=pages
             )
             parsed = extract_json(repaired or "")
         if parsed is None:
@@ -265,7 +340,13 @@ class ModelGateway:
         return parsed
 
     # ------------------------------------------------------------------ 页面分类
-    def classify_page_text(self, prev_text: str, current_text: str, next_text: str) -> Optional[Dict[str, Any]]:
+    def classify_page_text(
+        self,
+        prev_text: str,
+        current_text: str,
+        next_text: str,
+        page: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
         if not self.llm_available:
             return None
         system = (
@@ -283,23 +364,65 @@ class ModelGateway:
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
             self.config.llm_model,
             "页面文本分类",
+            pages=[page] if page is not None else None,
         )
         return self._normalize_page_result(result)
 
     def classify_page_text_batch(self, entries: List[Dict[str, Any]]) -> Optional[Any]:
         if not self.llm_available or not entries:
             return None
-        system = "你是 PDF 目录页分类器。只判断标记页，按页号返回 JSON 数组 [{page,type,score,reason}]。"
+        system = (
+            "你是 PDF 目录页分类器。只判断标记页，按页号返回 JSON 数组 "
+            "[{page,type,score,reason}]。"
+        )
         chunks = []
+        if entries[0].get("prev"):
+            chunks.append(
+                "<<<CONTEXT_BEFORE %d>>>\n%s\n<<<END CONTEXT>>>"
+                % (entries[0]["page"] - 1, entries[0]["prev"])
+            )
         for entry in entries:
             chunks.append("<<<PAGE %d>>>\n%s\n<<<END PAGE>>>" % (entry["page"], entry.get("text", "")))
-            for label in ("prev", "next"):
-                if entry.get(label):
-                    chunks.append("上下文%s（仅供参考，不需判断）<<<PAGE %d>>>\n%s" % ("前" if label == "prev" else "后", entry["page"] + (-1 if label == "prev" else 1), entry[label]))
-        user = "\n\n".join(chunks) + "\n\n按 1 基页号逐页判断；不得漏页。只输出 JSON 数组。"
-        return self._chat_json([{"role":"system","content":system},{"role":"user","content":user}], self.config.llm_model, "页面文本批量分类")
+        if entries[-1].get("next"):
+            chunks.append(
+                "<<<CONTEXT_AFTER %d>>>\n%s\n<<<END CONTEXT>>>"
+                % (entries[-1]["page"] + 1, entries[-1]["next"])
+            )
+        user = "\n\n".join(chunks) + "\n\n"
+        user += "上下文仅供参考，不需判断，不要输出上下文页号。"
+        user += "只判断 PAGE 标记页并输出 JSON 数组。"
+        return self._chat_json(
+            [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            self.config.llm_model, "页面文本批量分类", pages=[entry["page"] for entry in entries]
+        )
 
-    def classify_page_image(self, image_png: bytes) -> Optional[Dict[str, Any]]:
+    def classify_page_images_batch(self, entries: List[Dict[str, Any]]) -> Optional[Any]:
+        if not self.vlm_available or not entries:
+            return None
+        content: List[Dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": "判断每张图片是否为目录页。逐页按页号输出 JSON 数组 "
+                "[{page,type,score,reason}]。",
+            }
+        ]
+        for entry in entries:
+            content.append({"type": "text", "text": "<<<PAGE %d>>>" % entry["page"]})
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:image/png;base64,%s"
+                        % base64.b64encode(entry["image"]).decode("ascii")
+                    },
+                }
+            )
+        return self._chat_json(
+            [{"role": "user", "content": content}], self.config.vlm_model,
+            "页面图像批量分类", channel="vlm", pages=[entry["page"] for entry in entries]
+        )
+
+    def classify_page_image(self, image_png: bytes, page: Optional[int] = None) -> Optional[Dict[str, Any]]:
         if not self.vlm_available or not image_png:
             return None
         prompt = (
@@ -322,7 +445,7 @@ class ModelGateway:
                 ],
             }
         ]
-        result = self._chat_json(messages, self.config.vlm_model, "页面图像分类", channel="vlm")
+        result = self._chat_json(messages, self.config.vlm_model, "页面图像分类", channel="vlm", pages=[page] if page is not None else None)
         return self._normalize_page_result(result)
 
     def _normalize_page_result(self, result: Any) -> Optional[Dict[str, Any]]:
@@ -340,7 +463,12 @@ class ModelGateway:
         }
 
     # ------------------------------------------------------------------ 目录抽取
-    def extract_toc_text(self, toc_text: str, context: Optional[List[Dict[str, Any]]] = None) -> Optional[Any]:
+    def extract_toc_text(
+        self,
+        toc_text: str,
+        context: Optional[List[Dict[str, Any]]] = None,
+        pages: Optional[List[int]] = None,
+    ) -> Optional[Any]:
         if not self.llm_available:
             return None
         system = (
@@ -360,6 +488,7 @@ class ModelGateway:
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
             self.config.llm_model,
             "目录文本抽取",
+            pages=pages,
         )
 
     def extract_toc_images(self, images: List[Any]) -> Optional[Any]:
@@ -385,9 +514,10 @@ class ModelGateway:
                 }
             )
         messages = [{"role": "user", "content": content}]
-        return self._chat_json(messages, self.config.vlm_model, "目录图像抽取", channel="vlm")
+        page_numbers = [entry[0] + 1 for entry in images if isinstance(entry, tuple)]
+        return self._chat_json(messages, self.config.vlm_model, "目录图像抽取", channel="vlm", pages=page_numbers)
 
-    def merge_toc(self, text_result: Any, image_result: Any) -> Optional[Any]:
+    def merge_toc(self, text_result: Any, image_result: Any, pages: Optional[List[int]] = None) -> Optional[Any]:
         if not self.llm_available:
             return None
         system = (
@@ -405,6 +535,7 @@ class ModelGateway:
             [{"role": "system", "content": system}, {"role": "user", "content": user}],
             self.config.llm_model,
             "目录融合",
+            pages=pages,
         )
 
     # ------------------------------------------------------------------ Embedding
@@ -425,7 +556,40 @@ class ModelGateway:
                     continue
                 with self._lock: self.calls["embedding"] += 1
                 payload = {"model": self.config.embedding_model, "input": batch}
-                data = self._post(self._embedding_url(), payload)
+                call_started = time.monotonic()
+                try:
+                    data = self._post(self._embedding_url(), payload)
+                except Exception as exc:
+                    with self._lock:
+                        self.call_records.append({
+                            "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            "channel": "embedding",
+                            "purpose": "标题语义嵌入",
+                            "pages": [],
+                            "model": self.config.embedding_model,
+                            "prompt": {"input": batch},
+                            "response": None,
+                            "parsed": False,
+                            "retries": 0,
+                            "elapsed_seconds": round(time.monotonic() - call_started, 3),
+                            "usage": None,
+                            "error": "%s: %s" % (type(exc).__name__, str(exc).replace(self.config.llm_api_key, "[REDACTED]")),
+                        })
+                    raise
+                with self._lock:
+                    self.call_records.append({
+                        "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        "channel": "embedding",
+                        "purpose": "标题语义嵌入",
+                        "pages": [],
+                        "model": self.config.embedding_model,
+                        "prompt": {"input": batch},
+                        "response": "[embedding vectors omitted]",
+                        "parsed": True,
+                        "retries": 0,
+                        "elapsed_seconds": round(time.monotonic() - call_started, 3),
+                        "usage": data.get("usage"),
+                    })
                 items = data.get("data")
                 if not isinstance(items, list) or len(items) != len(batch):
                     raise ValueError("Embedding 返回数量与输入不一致")
