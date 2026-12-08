@@ -681,6 +681,7 @@ def _run_pipeline(
     mode: str,
     degraded_note: Optional[str] = None,
     page_heuristic_threshold: Optional[float] = None,
+    artifacts_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     started = time.monotonic()
     _LOG.info("pipeline start mode=%s input=%s pdf=%s offline=%s", mode, os.path.basename(input_name), os.path.basename(pdf_name) if pdf_name else "-", base_config.offline)
@@ -689,7 +690,7 @@ def _run_pipeline(
         input_path=input_path,
         output_path=None,
         pdf_path=pdf_path,
-        artifacts_dir=base_config.artifacts_dir or (input_path + ".artifacts"),
+        artifacts_dir=base_config.artifacts_dir or artifacts_dir or (input_path + ".artifacts"),
     )
     if page_heuristic_threshold is not None:
         config.page_heuristic_threshold = page_heuristic_threshold
@@ -820,6 +821,7 @@ def _parse_uploads(
                 input_name=input_name,
                 pdf_name=pdf_name,
                 mode=mode,
+                artifacts_dir=os.path.join(_cache_root(cache_dir), "results", final_key + ".artifacts"),
             )
 
         if not force_mineru:

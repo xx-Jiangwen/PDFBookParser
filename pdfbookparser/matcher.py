@@ -95,7 +95,12 @@ class TitleMatcher:
             for i in range(len(catalog_titles))
         ]
         if not catalog_titles or not content_titles:
-            return matches, content_blocks, self._stats(matches, content_titles)
+            stats = self._stats(matches, content_titles)
+            stats["unmatched_candidates"] = {
+                index: [] for index in range(len(catalog_titles))
+            }
+            stats["unmatched_content_indices"] = list(range(len(content_titles)))
+            return matches, content_blocks, stats
 
         content_matched = [False] * len(content_titles)
         pointer = 0
@@ -170,6 +175,32 @@ class TitleMatcher:
                 weak_count += 1
 
         stats = self._stats(matches, content_titles)
+        unmatched_candidates = {}
+        for catalog_index, match in enumerate(matches):
+            if match.content_index >= 0:
+                continue
+            candidates = []
+            for content_index, content_title in enumerate(content_titles):
+                semantic, text, fused = self._pair_score(
+                    catalog_index, content_index, catalog_titles, content_titles
+                )
+                candidates.append({
+                    "content_index": content_index,
+                    "title": content_title,
+                    "page_idx": content_blocks[content_index].page_idx,
+                    "pdf_page": content_blocks[content_index].page_idx + 1,
+                    "semantic": semantic,
+                    "text": text,
+                    "fused": fused,
+                })
+            unmatched_candidates[catalog_index] = sorted(
+                candidates, key=lambda candidate: candidate["fused"], reverse=True
+            )[:3]
+        stats["unmatched_candidates"] = unmatched_candidates
+        used_content_indices = {item.content_index for item in matches if item.content_index >= 0}
+        stats["unmatched_content_indices"] = [
+            index for index in range(len(content_titles)) if index not in used_content_indices
+        ]
         stats["strong_count"] = strong_count
         stats["weak_count"] = weak_count
         stats["embedding_used"] = self._vectors is not None

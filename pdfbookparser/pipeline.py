@@ -10,7 +10,6 @@ import json
 import os
 import time
 import logging
-from dataclasses import asdict
 from typing import Any, Dict, List, Optional, Sequence
 
 from .version import __version__
@@ -22,7 +21,7 @@ from .backfill import (
     sections_to_items,
     serialize_node,
 )
-from .artifacts import ArtifactWriter
+from .artifacts import ArtifactWriter, write_run_artifacts
 from .config import Config
 from .llm import ModelGateway
 from .matcher import TitleMatcher
@@ -59,16 +58,16 @@ def _refine_item_levels(
     items: List[TocItem],
     matches: Sequence[HeadingMatch],
     sections: Sequence[ContentSection],
-) -> int:
-    changed = 0
+) -> List[Dict[str, Any]]:
+    changes: List[Dict[str, Any]] = []
     for item, match in zip(items, matches):
         if match.content_index < 0 or match.content_index >= len(sections):
             continue
         level = sections[match.content_index].level
         if level and 1 <= level <= 6 and level != item.level:
+            changes.append({"title": item.title, "old_level": item.level, "new_level": level})
             item.level = level
-            changed += 1
-    return changed
+    return changes
 
 
 def _build_match_table(
@@ -86,7 +85,10 @@ def _build_match_table(
             if match.content_index < len(sections)
             else ""
         )
-        table.append(match.to_dict(toc_title=toc_title, content_title=content_title))
+        row = match.to_dict(toc_title=toc_title, content_title=content_title)
+        if 0 <= match.content_index < len(sections):
+            row["content_page_idx"] = sections[match.content_index].title_page_idx
+        table.append(row)
     return table
 
 
@@ -119,8 +121,11 @@ class PDFBookParser:
 
         try:
             started = time.monotonic()
+            stage_elapsed: Dict[str, float] = {}
+            classification_started = time.monotonic()
             classifier = PageClassifier(config, gateway, renderer)
             page_results, classifier_meta = classifier.classify(pages)
+            stage_elapsed["page_classification"] = round(time.monotonic() - classification_started, 3)
             toc_pages: List[int] = sorted(
                 {item.page_idx for item in page_results if item.final_type == PAGE_TOC}
             )
@@ -133,30 +138,41 @@ class PDFBookParser:
             match_table: List[Dict[str, Any]]
             matches: List[HeadingMatch]
             items: List[TocItem]
+            refinements: List[Dict[str, Any]] = []
+            toc_started = time.monotonic()
+            stage_elapsed["matching"] = 0.0
+            backfill_started = time.monotonic()
 
             if toc_pages:
                 builder = TocBuilder(config, gateway, renderer)
                 items, root, toc_meta = builder.build(pages, toc_pages)
+                stage_elapsed["toc_tree"] = round(time.monotonic() - toc_started, 3)
                 if items:
                     matcher = TitleMatcher(config, gateway)
+                    matching_started = time.monotonic()
                     matches, content_blocks, match_stats = matcher.match(
                         items, pages, set(toc_pages)
                     )
+                    stage_elapsed["matching"] = round(time.monotonic() - matching_started, 3)
+                    backfill_started = time.monotonic()
                     if config.refine_levels:
-                        refined = _refine_item_levels(items, matches, sections)
-                        toc_meta["refined_levels"] = refined
+                        refinements = _refine_item_levels(items, matches, sections)
+                        toc_meta["refined_levels"] = len(refinements)
+                        toc_meta["level_refinements"] = refinements
                         root = items_to_tree(items, title)
                     else:
                         root.title = title
                     attach_meta = attach_content(root, items, matches, content_blocks, sections)
                     match_table = _build_match_table(items, matches, sections)
                 else:
+                    backfill_started = time.monotonic()
                     items, root, matches, match_stats, match_table = self._build_direct_structure(
                         sections, title
                     )
                     toc_meta["source"] = "fallback_direct_structure"
                     attach_meta = attach_content(root, items, matches, [], sections)
             else:
+                backfill_started = time.monotonic()
                 items, root, matches, match_stats, match_table = self._build_direct_structure(
                     sections, title
                 )
@@ -167,6 +183,7 @@ class PDFBookParser:
                 }
                 attach_meta = attach_content(root, items, matches, [], sections)
                 gateway.note("未识别到目录页，直接按正文标题构建结构")
+                stage_elapsed["toc_tree"] = round(time.monotonic() - toc_started, 3)
 
             gap_meta = fill_catalog_gaps(
                 root,
@@ -177,6 +194,7 @@ class PDFBookParser:
                 config,
                 toc_page_indices=toc_pages,
             )
+            stage_elapsed["backfill"] = round(time.monotonic() - backfill_started, 3)
             gap_count = int(gap_meta.get("count") or 0)
             match_stats["inferred_count"] = gap_count
             match_stats["total_catalog_count"] = len(items) + gap_count
@@ -250,45 +268,45 @@ class PDFBookParser:
                 }
             )
 
-            if config.output_path:
-                output_dir = os.path.dirname(os.path.abspath(config.output_path))
-                if output_dir:
-                    os.makedirs(output_dir, exist_ok=True)
-                with open(config.output_path, "w", encoding="utf-8") as fh:
-                    json.dump(document, fh, ensure_ascii=False, indent=2)
             artifacts_dir = config.artifacts_dir
             if artifacts_dir is None and config.output_path:
                 artifacts_dir = os.path.splitext(os.path.abspath(config.output_path))[0] + ".artifacts"
+            stage_elapsed["total"] = round(time.monotonic() - started, 3)
+            if artifacts_dir:
+                document.setdefault("metadata", {})["artifacts_dir"] = os.path.abspath(artifacts_dir)
             if artifacts_dir:
                 try:
-                    writer = ArtifactWriter(artifacts_dir)
-                    safe_config = asdict(config); safe_config["llm_api_key"] = "***" if config.llm_api_key else ""
-                    by_channel_purpose={}
-                    token_usage={}
-                    for call in gateway.call_records:
-                        key=call["channel"]+":"+call["purpose"];by_channel_purpose[key]=by_channel_purpose.get(key,0)+1
-                        for usage_key,value in (call.get("usage") or {}).items():
-                            if isinstance(value,(int,float)): token_usage[usage_key]=token_usage.get(usage_key,0)+value
-                    writer.write_json("00_run.json", {"parser_version":__version__,"input":os.path.abspath(config.input_path),"pdf":os.path.abspath(pdf_path) if pdf_path else None,"config":safe_config,"elapsed_seconds":round(time.monotonic()-started,3),"calls":gateway.calls,"calls_by_channel_and_purpose":by_channel_purpose,"token_usage":token_usage,"degraded":gateway.degraded})
-                    classification={"scan":classifier_meta,"pages":[dict(x.to_dict(),heuristic=classifier_meta.get("heuristic_scores",{}).get(str(x.page_idx)),vlm_candidate=x.page_idx in classifier_meta.get("vlm_candidates",[])) for x in page_results]}
-                    writer.write_json("01_page_classification.json",classification)
-                    rows=["| 页 | 分数 | LLM | VLM | 最终 | 降级 |","|---:|---:|---|---|---|---|"]
-                    for x in page_results: rows.append("| %d | %s | %s/%s | %s/%s | %s | %s |"%(x.page_idx+1,(classifier_meta.get("heuristic_scores",{}).get(str(x.page_idx),{}) or {}).get("score",""),x.llm_type,x.llm_score,x.vlm_type,x.vlm_score,x.final_type,", ".join(x.degraded)))
-                    writer.write_text("01_page_classification.md","\n".join(rows)+"\n")
-                    writer.write_json("02_toc_chunks.json",toc_meta.get("chunks",[]))
-                    tree_data={"items":[i.to_dict() for i in items],"deduplicated":toc_meta.get("deduplicated",[]),"tree":document}
-                    writer.write_json("03_toc_tree.json",tree_data)
-                    writer.write_text("03_toc_tree.md","\n".join("  "*(i.level-1)+"- [L%d] %s（%s）"%(i.level,i.title,i.page_no if i.page_no is not None else "?") for i in items)+"\n")
-                    match_data={"toc_titles":[i.title for i in items],"body_titles":[{"title":s.title,"page_idx":s.title_page_idx} for s in sections],"matches":match_table,"stats":match_stats}
-                    writer.write_json("04_matching.json",match_data)
-                    writer.write_text("04_matching.md","| 目录项 | 正文项 | 类型 | 分数 | 正文页 |\n|---|---|---|---:|---:|\n"+"\n".join("| %s | %s | %s | %s | %s |"%(m.get("toc_title",""),m.get("content_title",""),m.get("kind",""),m.get("score",""),m.get("content_page_idx","")) for m in match_table)+"\n")
-                    writer.write_json("05_backfill.json",{"levels_refined":toc_meta.get("refined_levels",0),"gap_fill":gap_meta,"section_map":attach_meta.get("section_map"),"page_ranges":attach_meta.get("title_page_ranges")})
-                    writer.write_text("05_backfill.md",json.dumps({"levels_refined":toc_meta.get("refined_levels",0),"gap_fill":gap_meta},ensure_ascii=False,indent=2)+"\n")
-                    writer.write_text("llm_calls.jsonl","".join(json.dumps(x,ensure_ascii=False)+"\n" for x in gateway.call_records))
-                    writer.write_text("summary.md","# 解析摘要\n\n- 目录页：%s\n- 目录条目：%d\n- 匹配数：%s\n- 模型调用：%s\n- 总耗时：%.2f 秒\n- 降级：%s\n"%(toc_pages,len(items),match_stats.get("matched_count"),gateway.calls, time.monotonic()-started, gateway.degraded))
-                    document.setdefault("metadata",{})["artifacts_dir"]=os.path.abspath(artifacts_dir)
+                    writer = ArtifactWriter(
+                        artifacts_dir,
+                        secrets=[config.llm_api_key, config.mineru_api_token],
+                    )
+                    write_run_artifacts(
+                        writer=writer,
+                        parser_version=__version__,
+                        config=config,
+                        pdf_path=pdf_path,
+                        elapsed=stage_elapsed,
+                        gateway=gateway,
+                        classifier_meta=classifier_meta,
+                        page_results=page_results,
+                        toc_meta=toc_meta,
+                        items=items,
+                        root=root,
+                        match_table=match_table,
+                        match_stats=match_stats,
+                        sections=sections,
+                        refinements=refinements,
+                        gap_meta=gap_meta,
+                        backfill_meta=attach_meta,
+                        toc_pages=toc_pages,
+                    )
                 except Exception:
                     _LOG.exception("artifact generation failed")
+            if config.output_path:
+                output_dir = os.path.dirname(os.path.abspath(config.output_path))
+                os.makedirs(output_dir, exist_ok=True)
+                with open(config.output_path, "w", encoding="utf-8") as fh:
+                    json.dump(document, fh, ensure_ascii=False, indent=2)
             return document
         finally:
             renderer.close()
