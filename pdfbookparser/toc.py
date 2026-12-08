@@ -261,13 +261,8 @@ class TocBuilder:
         toc_page_indices: Sequence[int],
     ) -> Tuple[List[TocItem], TocNode, Dict[str, Any]]:
         toc_pages = [pages[i] for i in sorted(set(toc_page_indices)) if 0 <= i < len(pages)]
-        toc_text = "\n".join(
-            page.full_text(max_chars=self.config.max_page_chars) for page in toc_pages
-        )
-        if len(toc_text) > 24000:
-            toc_text = toc_text[:24000]
-
-        images: List[bytes] = []
+        toc_text = "\n".join(page.full_text() for page in toc_pages)
+        images: List[Any] = []
         image_paths: Dict[int, str] = {}
         can_render = bool(self.renderer and self.renderer.available)
         if can_render and (self.gateway.vlm_available or self.config.images_dir):
@@ -275,7 +270,7 @@ class TocBuilder:
                 for page in toc_pages:
                     data = self.renderer.render(page.page_idx)  # type: ignore[union-attr]
                     if data:
-                        images.append(data)
+                        images.append((page.page_idx, data))
             if self.config.images_dir:
                 image_paths = self.renderer.save_pages(  # type: ignore[union-attr]
                     [page.page_idx for page in toc_pages], self.config.images_dir
@@ -283,36 +278,37 @@ class TocBuilder:
 
         fallback_items = parse_toc_text(toc_text)
 
-        text_raw = self.gateway.extract_toc_text(toc_text) if self.gateway.llm_available else None
-        image_raw = self.gateway.extract_toc_images(images) if images else None
-        text_items = _normalize_items(text_raw, "llm")
-        image_items = _normalize_items(image_raw, "vlm")
+        chunk_n = max(1, int(self.config.toc_chunk_pages))
+        chunks = [toc_pages[i:i+chunk_n] for i in range(0,len(toc_pages),chunk_n)] or [[]]
+        all_items: List[TocItem] = []
+        chunk_details=[]
+        for chunk in chunks:
+            text = "\n".join(p.full_text() for p in chunk)
+            fallback = parse_toc_text(text)
+            context = [{"title":i.title,"level":i.level,"page":i.page_no} for i in all_items[-5:]]
+            text_raw = self.gateway.extract_toc_text(text, context) if self.gateway.llm_available else None
+            chunk_images=[entry for entry in images if any(p.page_idx==entry[0] for p in chunk)]
+            image_raw = self.gateway.extract_toc_images(chunk_images) if chunk_images else None
+            text_items=_normalize_items(text_raw,"llm"); image_items=_normalize_items(image_raw,"vlm")
+            merged_raw=self.gateway.merge_toc(text_raw,image_raw) if text_items and image_items and self.gateway.llm_available else None
+            merged=_normalize_items(merged_raw,"merged")
+            combined=merged or (_merge_fallback(text_items,image_items) if text_items and image_items else text_items or image_items or fallback)
+            _fill_pages(combined,fallback)
+            chunk_details.append({"pages":[p.page_idx for p in chunk],"context":context,"text_items":[i.to_dict() for i in text_items],"vlm_items":[i.to_dict() for i in image_items],"merged_items":[i.to_dict() for i in combined],"fallback_items":[i.to_dict() for i in fallback]})
+            all_items.extend(combined)
+        dedupe=[]; items=[]; seen=set()
+        for item in all_items:
+            key=(normalize_title(item.title),item.page_no)
+            if key in seen: dedupe.append(item.to_dict()); continue
+            seen.add(key); items.append(item)
+        fallback_items = parse_toc_text(toc_text)
+        text_items = [item for d in chunk_details for item in _normalize_items(d["text_items"], "llm")]
+        image_items = [item for d in chunk_details for item in _normalize_items(d["vlm_items"], "vlm")]
+        merged_items = []
 
-        merged_raw = None
-        if text_items and image_items and self.gateway.llm_available:
-            merged_raw = self.gateway.merge_toc(text_raw, image_raw)
-        merged_items = _normalize_items(merged_raw, "merged")
-
-        source = "fallback"
-        if merged_items:
-            items = merged_items
-            source = "llm+vlm+merge"
-            _fill_pages(items, fallback_items)
-        elif text_items and image_items:
-            items = _merge_fallback(text_items, image_items)
-            source = "llm+vlm+heuristic_merge"
-            _fill_pages(items, fallback_items)
-        elif text_items:
-            items = text_items
-            source = "llm"
-            _fill_pages(items, fallback_items)
-        elif image_items:
-            items = image_items
-            source = "vlm"
-            _fill_pages(items, fallback_items)
-        else:
+        source = "chunked" if any(d["text_items"] or d["vlm_items"] for d in chunk_details) else "fallback"
+        if source == "fallback":
             items = fallback_items
-            source = "fallback"
 
         root = items_to_tree(items)
         meta = {
@@ -326,6 +322,7 @@ class TocBuilder:
             "images_rendered": len(images),
             "image_paths": image_paths,
             "degraded": list(self.gateway.degraded),
+            "chunks": chunk_details, "deduplicated": dedupe,
         }
         _LOG.info(
             "toc extraction source=%s items=%d fallback=%d llm=%d vlm=%d merged=%d toc_pages=%s",

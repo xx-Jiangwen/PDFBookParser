@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .config import Config
@@ -169,41 +170,63 @@ class PageClassifier:
 
         # 1) LLM：上一页 / 当前页 / 下一页
         llm_enabled = self.gateway.llm_available
-        if self.config.max_llm_pages and self.config.max_llm_pages > 0:
-            llm_pages = pages[: self.config.max_llm_pages]
-        else:
-            llm_pages = pages
-
-        for page in llm_pages:
-            if not llm_enabled or not self.gateway.llm_available:
-                break
-            prev_text = pages[page.page_idx - 1].full_text(self.config.max_page_chars) if page.page_idx > 0 else ""
-            next_text = (
-                pages[page.page_idx + 1].full_text(self.config.max_page_chars)
-                if page.page_idx + 1 < len(pages)
-                else ""
-            )
-            current_text = page.full_text(self.config.max_page_chars)
-            if not current_text.strip():
-                continue
-            pred = self.gateway.classify_page_text(prev_text, current_text, next_text)
-            if pred:
-                results[page.page_idx].llm_type = pred["type"]
-                results[page.page_idx].llm_score = pred["score"]
-                results[page.page_idx].reason = pred.get("reason", "")
+        scan_n = min(len(pages), self.config.toc_scan_pages or max(50, int(len(pages) * .15 + .999)))
+        llm_idxs = list(range(scan_n))
+        if self.config.max_llm_pages > 0:
+            llm_idxs = llm_idxs[:self.config.max_llm_pages]
+        batch_size = max(1, self.config.llm_page_batch_size)
+        batches = [llm_idxs[i:i + batch_size] for i in range(0, len(llm_idxs), batch_size)]
+        def run_batch(indices):
+            entries = [{"page": i + 1, "text": pages[i].full_text(self.config.max_page_chars),
+                "prev": pages[i-1].full_text(600) if i else "",
+                "next": pages[i+1].full_text(600) if i+1 < len(pages) else ""} for i in indices]
+            entries = [e for e in entries if e["text"].strip()]
+            if batch_size == 1:
+                output=[]
+                for e in entries:
+                    pred=self.gateway.classify_page_text(e["prev"],e["text"],e["next"])
+                    if pred: output.append(dict(pred,page=e["page"]))
+                return indices, output
+            return indices, self.gateway.classify_page_text_batch(entries) or []
+        if llm_enabled:
+            with ThreadPoolExecutor(max_workers=max(1, self.config.max_concurrency)) as pool:
+                for future in as_completed([pool.submit(run_batch, b) for b in batches]):
+                    indices, raw = future.result()
+                    got = {}
+                    if isinstance(raw, list):
+                        for rec in raw:
+                            if isinstance(rec, dict):
+                                try: idx = int(rec.get("page")) - 1
+                                except (TypeError, ValueError): continue
+                                pred = self.gateway._normalize_page_result(rec)
+                                if idx in indices and pred: got[idx] = pred
+                    for idx in indices:
+                        if idx in got:
+                            results[idx].llm_type=got[idx]["type"]; results[idx].llm_score=got[idx]["score"]; results[idx].reason=got[idx].get("reason","")
+                        else: results[idx].degraded.append("llm_missing_or_invalid_batch_result")
+        found_toc = any(r.llm_type == PAGE_TOC for r in results[:scan_n])
+        tail_idxs = list(range(max(scan_n, len(pages)-scan_n), len(pages))) if self.config.toc_scan_tail and not found_toc else []
+        for idx in tail_idxs:
+            if llm_enabled:
+                pred=self.gateway.classify_page_text(pages[idx-1].full_text(600) if idx else "", pages[idx].full_text(self.config.max_page_chars), pages[idx+1].full_text(600) if idx+1<len(pages) else "")
+                if pred: results[idx].llm_type=pred["type"];results[idx].llm_score=pred["score"];results[idx].reason=pred.get("reason","")
 
         # 2) VLM：页面图像
+        scan_idxs = set(llm_idxs + tail_idxs)
+        candidates = {i for i in scan_idxs if heuristic_scores[i][0] >= self.config.toc_candidate_threshold or results[i].llm_type == PAGE_TOC}
+        candidates.update(j for i in list(candidates) for j in range(max(0,i-2),min(len(pages),i+3)))
+        for i in scan_idxs - candidates:
+            results[i].degraded.append("vlm_not_candidate")
         if self.gateway.vlm_available and self.renderer and self.renderer.available:
-            for page in pages:
-                if not self.gateway.vlm_available:
-                    break
-                image = self.renderer.render(page.page_idx)
-                if not image:
-                    continue
-                pred = self.gateway.classify_page_image(image)
-                if pred:
-                    results[page.page_idx].vlm_type = pred["type"]
-                    results[page.page_idx].vlm_score = pred["score"]
+            def classify_image(idx):
+                image = self.renderer.render(idx)
+                return idx, self.gateway.classify_page_image(image) if image else None
+            with ThreadPoolExecutor(max_workers=max(1,self.config.max_concurrency)) as pool:
+                futures=[pool.submit(classify_image,i) for i in sorted(candidates)]
+                for future in as_completed(futures):
+                    idx,pred=future.result()
+                    if pred:
+                        results[idx].vlm_type=pred["type"]; results[idx].vlm_score=pred["score"]
 
         # 3) 缺失通道的降级：使用启发式结果补齐，保证融合仍可运行
         for page in pages:
@@ -260,5 +283,7 @@ class PageClassifier:
                 }
                 for page_idx, value in heuristic_scores.items()
             },
+            "scan_head_pages": scan_n, "scan_tail_pages": tail_idxs,
+            "vlm_candidates": sorted(candidates) if self.gateway.vlm_available and self.renderer and self.renderer.available else [],
         }
         return results, meta

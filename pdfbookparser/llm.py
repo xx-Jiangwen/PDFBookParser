@@ -10,6 +10,8 @@ import base64
 import json
 import logging
 import time
+import threading
+import datetime
 import re
 import urllib.error
 import urllib.request
@@ -101,6 +103,9 @@ class ModelGateway:
         self._embedding_failed = False
         self._embedding_cache: Dict[str, List[float]] = {}
         self.calls = {"llm": 0, "vlm": 0, "embedding": 0}
+        self._lock = threading.RLock()
+        self._channel_errors = {"llm": 0, "vlm": 0}
+        self.call_records: List[Dict[str, Any]] = []
 
     # ------------------------------------------------------------------ 能力
     @property
@@ -116,8 +121,9 @@ class ModelGateway:
         return self.config.embedding_ready and not self._embedding_failed
 
     def note(self, message: str) -> None:
-        if message not in self.degraded:
-            self.degraded.append(message)
+        with self._lock:
+            if message not in self.degraded:
+                self.degraded.append(message)
 
     # ------------------------------------------------------------------ HTTP
     def _post(self, url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -157,31 +163,47 @@ class ModelGateway:
         purpose: str,
         channel: str = "llm",
     ) -> Optional[str]:
-        self.calls["vlm" if channel == "vlm" else "llm"] += 1
+        with self._lock:
+            self.calls["vlm" if channel == "vlm" else "llm"] += 1
         started = time.monotonic()
         payload = {
             "model": model,
             "messages": messages,
             "temperature": self.config.llm_temperature,
         }
-        try:
-            data = self._post(self._chat_url(), payload)
-        except urllib.error.HTTPError as exc:
-            detail = ""
+        retries = max(0, int(getattr(self.config, "llm_max_retries", 2)))
+        for attempt in range(retries + 1):
             try:
-                detail = exc.read().decode("utf-8", errors="replace")[:300]
-            except Exception:
-                pass
-            self.note("%s 调用失败(HTTP %s)%s" % (purpose, exc.code, (": " + detail) if detail else ""))
-            _LOG.warning("chat channel=%s task=%s status=http_%s elapsed=%.1fs", channel, purpose, exc.code, time.monotonic() - started)
-            if exc.code in (401, 403, 404):
-                self._mark_failed(channel)
-            return None
-        except Exception as exc:
-            self.note("%s 调用失败: %s" % (purpose, exc))
-            _LOG.exception("chat channel=%s task=%s status=error elapsed=%.1fs", channel, purpose, time.monotonic() - started)
-            self._mark_failed(channel)
-            return None
+                data = self._post(self._chat_url(), payload)
+                with self._lock:
+                    self._channel_errors[channel] = 0
+                break
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", errors="replace")[:300]
+                except Exception:
+                    pass
+                self.note("%s 调用失败(HTTP %s)%s" % (purpose, exc.code, (": " + detail) if detail else ""))
+                _LOG.warning("chat channel=%s task=%s status=http_%s elapsed=%.1fs", channel, purpose, exc.code, time.monotonic() - started)
+                if exc.code in (401, 403, 404):
+                    self._mark_failed(channel); return None
+                if exc.code == 429 or exc.code >= 500:
+                    if attempt < retries:
+                        time.sleep(min(8, 0.5 * (2 ** attempt))); continue
+                with self._lock:
+                    self._channel_errors[channel] += 1
+                    if self._channel_errors[channel] >= 3: self._mark_failed(channel)
+                return None
+            except Exception as exc:
+                self.note("%s 调用失败: %s" % (purpose, exc))
+                _LOG.exception("chat channel=%s task=%s status=error elapsed=%.1fs", channel, purpose, time.monotonic() - started)
+                if attempt < retries:
+                    time.sleep(min(8, 0.5 * (2 ** attempt))); continue
+                with self._lock:
+                    self._channel_errors[channel] += 1
+                    if self._channel_errors[channel] >= 3: self._mark_failed(channel)
+                return None
 
         try:
             choices = data.get("choices") or []
@@ -196,6 +218,14 @@ class ModelGateway:
                 self.note("%s 返回空内容" % purpose)
                 _LOG.warning("chat channel=%s task=%s status=empty elapsed=%.1fs", channel, purpose, time.monotonic() - started)
                 return None
+            safe_messages = json.loads(json.dumps(messages, ensure_ascii=False))
+            for msg in safe_messages:
+                if isinstance(msg.get("content"), list):
+                    for part in msg["content"]:
+                        if isinstance(part, dict) and part.get("type") == "image_url":
+                            part["image_url"] = "[图片占位符]"
+            record={"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"channel":channel,"purpose":purpose,"pages":[],"model":model,"prompt":safe_messages,"response":content,"parsed":extract_json(content) is not None,"retries":attempt,"elapsed_seconds":round(time.monotonic()-started,3),"usage":data.get("usage")}
+            with self._lock: self.call_records.append(record)
             _LOG.info("chat channel=%s task=%s status=ok elapsed=%.1fs", channel, purpose, time.monotonic() - started)
             return content
         except Exception as exc:
@@ -203,10 +233,9 @@ class ModelGateway:
             return None
 
     def _mark_failed(self, channel: str) -> None:
-        if channel == "vlm":
-            self._vlm_failed = True
-        else:
-            self._llm_failed = True
+        with self._lock:
+            if channel == "vlm": self._vlm_failed = True
+            else: self._llm_failed = True
 
     def _chat_json(
         self,
@@ -257,6 +286,19 @@ class ModelGateway:
         )
         return self._normalize_page_result(result)
 
+    def classify_page_text_batch(self, entries: List[Dict[str, Any]]) -> Optional[Any]:
+        if not self.llm_available or not entries:
+            return None
+        system = "你是 PDF 目录页分类器。只判断标记页，按页号返回 JSON 数组 [{page,type,score,reason}]。"
+        chunks = []
+        for entry in entries:
+            chunks.append("<<<PAGE %d>>>\n%s\n<<<END PAGE>>>" % (entry["page"], entry.get("text", "")))
+            for label in ("prev", "next"):
+                if entry.get(label):
+                    chunks.append("上下文%s（仅供参考，不需判断）<<<PAGE %d>>>\n%s" % ("前" if label == "prev" else "后", entry["page"] + (-1 if label == "prev" else 1), entry[label]))
+        user = "\n\n".join(chunks) + "\n\n按 1 基页号逐页判断；不得漏页。只输出 JSON 数组。"
+        return self._chat_json([{"role":"system","content":system},{"role":"user","content":user}], self.config.llm_model, "页面文本批量分类")
+
     def classify_page_image(self, image_png: bytes) -> Optional[Dict[str, Any]]:
         if not self.vlm_available or not image_png:
             return None
@@ -298,14 +340,17 @@ class ModelGateway:
         }
 
     # ------------------------------------------------------------------ 目录抽取
-    def extract_toc_text(self, toc_text: str) -> Optional[Any]:
+    def extract_toc_text(self, toc_text: str, context: Optional[List[Dict[str, Any]]] = None) -> Optional[Any]:
         if not self.llm_available:
             return None
         system = (
             "你是目录结构抽取器。请从目录页文本中抽取所有标题项，恢复层级关系。"
             "标题后可能有引导点和页码；页码是印刷页码。"
         )
-        user = (
+        context_text = ""
+        if context:
+            context_text = "已抽取的前文（仅供层级衔接，不要重复输出）：\n" + json.dumps(context, ensure_ascii=False) + "\n\n"
+        user = context_text + (
             "目录页文本：\n<<<TOC\n%s\nTOC>>>\n\n"
             "只输出 JSON：{\"items\":[{\"title\":\"标题\",\"level\":1,\"page\":6}]}。"
             "level 从 1 开始，1 为最高层；page 为目录中标注的页码，没有则填 null。"
@@ -317,7 +362,7 @@ class ModelGateway:
             "目录文本抽取",
         )
 
-    def extract_toc_images(self, images: List[bytes]) -> Optional[Any]:
+    def extract_toc_images(self, images: List[Any]) -> Optional[Any]:
         if not self.vlm_available or not images:
             return None
         prompt = (
@@ -326,7 +371,10 @@ class ModelGateway:
             "level 从 1 开始，1 为最高层；page 为目录中标注的页码，没有则填 null。"
         )
         content: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
-        for image in images:
+        for entry in images:
+            page, image = entry if isinstance(entry, tuple) else (None, entry)
+            if page is not None:
+                content.append({"type":"text", "text":"目录页 PDF 第 %d 页" % (page + 1)})
             content.append(
                 {
                     "type": "image_url",
@@ -363,7 +411,8 @@ class ModelGateway:
     def embed(self, texts: List[str]) -> Optional[List[List[float]]]:
         if not self.embedding_available:
             return None
-        missing = [text for text in texts if text not in self._embedding_cache]
+        with self._lock:
+            missing = [text for text in texts if text not in self._embedding_cache]
         batch_size = max(1, int(self.config.embedding_batch_size))
         _LOG.info(
             "embedding start input=%d uncached=%d batch_size=%d model=%s",
@@ -374,7 +423,7 @@ class ModelGateway:
                 batch = missing[start : start + batch_size]
                 if not batch:
                     continue
-                self.calls["embedding"] += 1
+                with self._lock: self.calls["embedding"] += 1
                 payload = {"model": self.config.embedding_model, "input": batch}
                 data = self._post(self._embedding_url(), payload)
                 items = data.get("data")
@@ -384,7 +433,7 @@ class ModelGateway:
                     vector = item.get("embedding") if isinstance(item, dict) else None
                     if not isinstance(vector, list):
                         raise ValueError("Embedding 向量格式非法")
-                    self._embedding_cache[text] = [float(v) for v in vector]
+                    with self._lock: self._embedding_cache[text] = [float(v) for v in vector]
                 dimension = len(self._embedding_cache[batch[0]]) if batch else 0
                 _LOG.info(
                     "embedding batch=%d/%d items=%d dimensions=%d status=ok",
@@ -397,4 +446,4 @@ class ModelGateway:
             self.note("Embedding 调用失败，语义相似度使用字符 n-gram 降级: %s" % exc)
             self._embedding_failed = True
             return None
-        return [self._embedding_cache[text] for text in texts]
+        with self._lock: return [self._embedding_cache[text] for text in texts]

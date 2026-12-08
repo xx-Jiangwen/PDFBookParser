@@ -58,6 +58,8 @@ _ENV_MAP = {
     "PDFBP_RENDER_DPI": ("render_dpi", _as_int),
     "PDFBP_MAX_PAGE_CHARS": ("max_page_chars", _as_int),
     "PDFBP_MAX_LLM_PAGES": ("max_llm_pages", _as_int),
+    "PDFBP_TOC_SCAN_PAGES": ("toc_scan_pages", _as_int),
+    "PDFBP_TOC_SCAN_TAIL": ("toc_scan_tail", _as_bool),
     "PDFBP_REFINE_LEVELS": ("refine_levels", _as_bool),
     "PDFBP_CATALOG_GAP_FILL": ("catalog_gap_fill", _as_bool),
     "PDFBP_EXPAND_TITLE_CANDIDATES": ("expand_title_candidates", _as_bool),
@@ -149,6 +151,15 @@ class Config:
     catalog_gap_fill: bool = True
     expand_title_candidates: bool = True
     max_llm_pages: int = 0
+    toc_scan_pages: int = 0
+    toc_scan_tail: bool = True
+    llm_page_batch_size: int = 5
+    vlm_page_batch_size: int = 6
+    toc_candidate_threshold: float = 0.25
+    max_concurrency: int = 4
+    llm_max_retries: int = 2
+    toc_chunk_pages: int = 3
+    artifacts_dir: Optional[str] = None
 
     # ------------------------------------------------------------------ 能力判断
     @property
@@ -233,3 +244,8 @@ class Config:
             self.max_page_chars = 4000
         if self.embedding_batch_size <= 0:
             self.embedding_batch_size = 25
+        for name in ("llm_page_batch_size", "vlm_page_batch_size", "max_concurrency", "toc_chunk_pages"):
+            if getattr(self, name) <= 0:
+                setattr(self, name, 1)
+        self.llm_max_retries = max(0, int(self.llm_max_retries))
+        self.toc_scan_pages = max(0, int(self.toc_scan_pages))
