@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>结构检索 · 书构</title>
+  <link rel="stylesheet" href="search.css">
+  <script defer src="search.js"></script>
+</head>
+<body>
+  <header class="search-header">
+    <div>
+      <a href="index.html">← 返回解析页</a>
+      <h1>结构检索</h1>
+      <p>在正文中查找，同时返回目录层级、相邻章节和页码。</p>
+    </div>
+    <a class="secondary-link" href="debug.html">调试查看器</a>
+  </header>
+
+  <main>
+    <form id="searchForm" class="search-panel">
+      <label class="query-field">查询
+        <input id="queryInput" type="search" autocomplete="off" placeholder="例如：加速度的方向">
+      </label>
+      <label>书籍
+        <select id="bookSelect"><option value="">全部书籍</option></select>
+      </label>
+      <label>模式
+        <select id="modeSelect">
+          <option value="hybrid_hier">层级混合</option>
+          <option value="hybrid">混合</option>
+          <option value="bm25">BM25</option>
+          <option value="vector">向量</option>
+        </select>
+      </label>
+      <label>Top K
+        <select id="topSelect">
+          <option>5</option>
+          <option>10</option>
+          <option>20</option>
+        </select>
+      </label>
+      <label>展开
+        <select id="expandSelect">
+          <option value="chunk">命中块</option>
+          <option value="section">整节</option>
+        </select>
+      </label>
+      <button id="searchButton" type="submit">检索</button>
+    </form>
+
+    <div class="search-layout">
+      <section class="results-panel">
+        <div id="status" class="status">输入查询后开始检索。</div>
+        <div id="results"></div>
+      </section>
+      <aside class="toc-panel">
+        <div class="toc-head">
+          <strong>目录定位</strong>
+          <button id="clearScope" type="button">全库</button>
+        </div>
+        <div id="scopeLabel" class="muted">尚未选择范围</div>
+        <div id="toc"></div>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>
