@@ -224,10 +224,12 @@ def index_document(
                     "node_id": row["node_id"],
                     "book_id": book_id,
                     "parent_id": row["parent_id"],
+                    "seq": row["sequence"],
                     "ord": row["sibling_order"],
                     "level": row["level"],
                     "title": row["title"],
                     "title_prefix": str(row["title_prefix"] or ""),
+                    "title_path": " > ".join(row["path"]),
                     "path": row["path"],
                     "page_start": _page_index_to_number(node.get("page_start")),
                     "page_end": _page_index_to_number(node.get("page_end")),
@@ -244,7 +246,8 @@ def index_document(
                     "chunk_count": len(row["chunks"]),
                     "char_count": row["char_count"],
                     "fts_title_path": tokenized_text(" > ".join(row["path"])),
-                    "lead": tokenized_text(lead),
+                    "lead": lead,
+                    "fts_lead": tokenized_text(lead),
                 }
             )
 
@@ -263,6 +266,7 @@ def index_document(
                     "page_end": chunk.page_end,
                     "block_types": chunk.block_types,
                     "char_count": chunk.char_count,
+                    "title_path": chunk_row["title_path"],
                     "fts_title_path": tokenized_text(chunk_row["title_path"]),
                     "fts_body": tokenized_text(chunk.text),
                 }
@@ -298,6 +302,7 @@ def index_document(
         return {
             "book_id": book_id,
             "title": book_title,
+            "backend": backend.__class__.__name__,
             "db": os.path.abspath(db_path),
             "nodes": len(node_summaries),
             "chunks": len(all_chunks),

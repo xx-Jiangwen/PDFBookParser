@@ -5,8 +5,9 @@ from __future__ import annotations
 import math
 import sqlite3
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, Union
 
+from ..config import Config
 from .store import (
     blob_to_vector,
     connect_database,
@@ -24,6 +25,23 @@ class RecallHit:
 
     item_id: str
     score: float
+
+
+@dataclass
+class BackendSelection:
+    """Selected backend plus any automatic degradation warning."""
+
+    backend: "RetrievalBackend"
+    kind: str
+    warning: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class QueryInput:
+    """Original query text plus SQLite-style pre-tokenization."""
+
+    text: str
+    tokens: Tuple[str, ...]
 
 
 class RetrievalBackend(Protocol):
@@ -81,7 +99,7 @@ class RetrievalBackend(Protocol):
 
     def bm25_chunks(
         self,
-        query_tokens: Sequence[str],
+        query: Union[QueryInput, Sequence[str]],
         filters: Mapping[str, Any],
         size: int,
     ) -> List[RecallHit]: ...
@@ -95,7 +113,7 @@ class RetrievalBackend(Protocol):
 
     def bm25_nodes(
         self,
-        query_tokens: Sequence[str],
+        query: Union[QueryInput, Sequence[str]],
         filters: Mapping[str, Any],
         size: int,
     ) -> List[RecallHit]: ...
@@ -252,7 +270,7 @@ class SqliteBackend:
                     node["node_id"],
                     book_id,
                     node.get("fts_title_path", ""),
-                    node.get("lead", ""),
+                    node.get("fts_lead", node.get("lead", "")),
                 ),
             )
         for chunk in chunks:
@@ -528,10 +546,11 @@ class SqliteBackend:
 
     def bm25_chunks(
         self,
-        query_tokens: Sequence[str],
+        query: Union[QueryInput, Sequence[str]],
         filters: Mapping[str, Any],
         size: int,
     ) -> List[RecallHit]:
+        query_tokens = query.tokens if isinstance(query, QueryInput) else query
         expression = fts_query_tokens(query_tokens)
         if not expression or size <= 0:
             return []
@@ -595,10 +614,11 @@ class SqliteBackend:
 
     def bm25_nodes(
         self,
-        query_tokens: Sequence[str],
+        query: Union[QueryInput, Sequence[str]],
         filters: Mapping[str, Any],
         size: int,
     ) -> List[RecallHit]:
+        query_tokens = query.tokens if isinstance(query, QueryInput) else query
         expression = fts_query_tokens(query_tokens)
         if not expression or size <= 0:
             return []
@@ -682,33 +702,137 @@ class SqliteBackend:
         ).fetchall()
         return {row["book_id"]: dict(row) for row in rows}
 
+    def export_book(self, book_id: str) -> Dict[str, Any]:
+        """Export one SQLite book without changing or re-embedding it."""
+        book_row = self.connection.execute(
+            "SELECT * FROM books WHERE book_id = ?",
+            (book_id,),
+        ).fetchone()
+        if book_row is None:
+            raise ValueError("SQLite 中未找到书籍：%s" % book_id)
+        node_rows = self.connection.execute(
+            "SELECT rowid, * FROM nodes WHERE book_id = ? ORDER BY rowid",
+            (book_id,),
+        ).fetchall()
+        chunk_rows = self.connection.execute(
+            """
+            SELECT * FROM chunks
+             WHERE book_id = ?
+             ORDER BY node_id, ord
+            """,
+            (book_id,),
+        ).fetchall()
+        chunks = [_chunk_dict(row) for row in chunk_rows]
+        chunks_by_node: Dict[str, List[Dict[str, Any]]] = {}
+        for chunk in chunks:
+            chunks_by_node.setdefault(chunk["node_id"], []).append(chunk)
+        nodes = []
+        for row in node_rows:
+            node = _node_dict(row)
+            lead = " ".join(
+                chunk["text"]
+                for chunk in chunks_by_node.get(node["node_id"], [])
+            )[:200]
+            nodes.append(
+                {
+                    **node,
+                    "seq": row["rowid"],
+                    "title_path": " > ".join(node["path"]),
+                    "lead": lead,
+                }
+            )
+        vector_rows = self.connection.execute(
+            """
+            SELECT v.* FROM vectors v
+              JOIN chunks c ON c.chunk_id = v.chunk_id
+             WHERE c.book_id = ?
+            """,
+            (book_id,),
+        ).fetchall()
+        vectors = [
+            {
+                "chunk_id": row["chunk_id"],
+                "model": row["model"],
+                "vector": blob_to_vector(bytes(row["vec"])),
+                "text_hash": row["text_hash"],
+            }
+            for row in vector_rows
+        ]
+        return {
+            "book": dict(book_row),
+            "nodes": nodes,
+            "chunks": chunks,
+            "vectors": vectors,
+        }
 
-class ElasticsearchBackend:
-    """Placeholder for the planned Elasticsearch backend."""
 
-    def __init__(self, db_path: str = "", **_: Any):
-        self.db_path = db_path
-
-    def close(self) -> None:
-        return None
-
-    def _unsupported(self) -> None:
-        raise NotImplementedError(
-            "Elasticsearch 后端尚未实现；当前请使用 --backend sqlite"
-        )
-
-    def __getattr__(self, name: str) -> Any:
-        def unsupported(*args: Any, **kwargs: Any) -> None:
-            self._unsupported()
-
-        return unsupported
-
-
-def create_backend(kind: str, db_path: str, *, create: bool = True) -> RetrievalBackend:
+def create_backend(
+    kind: str,
+    db_path: str,
+    *,
+    create: bool = True,
+    config: Optional[Config] = None,
+    transport: Optional[Any] = None,
+) -> RetrievalBackend:
     """Create a backend by name."""
     normalized = (kind or "sqlite").strip().lower()
     if normalized == "sqlite":
         return SqliteBackend(db_path, create=create)
     if normalized == "es":
-        return ElasticsearchBackend(db_path)
+        from .es_backend import ElasticsearchBackend
+
+        return ElasticsearchBackend(
+            db_path,
+            config=config,
+            transport=transport,
+        )
     raise ValueError("未知检索后端：%s" % kind)
+
+
+def select_backend(
+    kind: str,
+    db_path: str,
+    *,
+    config: Optional[Config] = None,
+    explicit: bool = False,
+    create: bool = False,
+    transport: Optional[Any] = None,
+) -> BackendSelection:
+    """Select a backend, auto-degrading ES to SQLite only when implicit."""
+    normalized = (kind or "es").strip().lower()
+    if normalized == "sqlite":
+        return BackendSelection(
+            create_backend(
+                "sqlite",
+                db_path,
+                create=create,
+                config=config,
+            ),
+            "sqlite",
+        )
+    if normalized != "es":
+        raise ValueError("未知检索后端：%s" % kind)
+    backend = create_backend(
+        "es",
+        db_path,
+        create=create,
+        config=config,
+        transport=transport,
+    )
+    availability_error = getattr(backend, "availability_error", None)
+    error = availability_error() if availability_error else None
+    if error is None:
+        return BackendSelection(backend, "es")
+    if explicit:
+        raise RuntimeError(error)
+    sqlite_backend = create_backend(
+        "sqlite",
+        db_path,
+        create=create,
+        config=config,
+    )
+    return BackendSelection(
+        sqlite_backend,
+        "sqlite",
+        "Elasticsearch 不可达，已自动降级到 SQLite：%s" % error,
+    )

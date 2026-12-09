@@ -6,7 +6,7 @@ import math
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from .backend import RecallHit, RetrievalBackend, create_backend
+from .backend import QueryInput, RecallHit, RetrievalBackend, create_backend
 from .tokenizer import tokenize, unique_query_terms
 
 RRF_K = 60
@@ -222,12 +222,16 @@ def search(
             title_weight=title_weight,
             body_weight=body_weight,
         )
+        query_input = QueryInput(text=query, tokens=tuple(query_tokens))
         has_vectors = bool(model) and store.has_vectors(model, book_ids)
         query_vector: Optional[List[float]] = None
         vector_error: Optional[str] = None
         if mode in {"vector", "hybrid", "hybrid_hier"}:
             if gateway is None or not getattr(gateway, "embedding_available", False):
-                vector_error = "查询向量不可用：缺少可用的 Embedding 网关"
+                vector_error = (
+                    "查询向量不可用：缺少可用的 Embedding 网关；"
+                    "请通过 --config 传入包含 Embedding 配置的 JSON 文件"
+                )
             elif not has_vectors:
                 vector_error = "索引中没有可用的块向量"
             else:
@@ -253,11 +257,11 @@ def search(
         vector_hits: List[RecallHit] = []
         node_hits: List[RecallHit] = []
         if effective_mode != "vector":
-            bm25_hits = store.bm25_chunks(query_tokens, filters, size)
+            bm25_hits = store.bm25_chunks(query_input, filters, size)
         if effective_mode in {"vector", "hybrid", "hybrid_hier"} and query_vector:
             vector_hits = store.vector_chunks(query_vector, filters, size)
         if effective_mode in {"hybrid_hier", "bm25_hier"}:
-            node_hits = store.bm25_nodes(query_tokens, filters, size)
+            node_hits = store.bm25_nodes(query_input, filters, size)
 
         bm25_ranks = _rank_map(bm25_hits)
         vector_ranks = _rank_map(vector_hits)
@@ -402,6 +406,11 @@ def search(
                 break
         response["took_ms"] = int((time.monotonic() - started) * 1000)
         return response
+    except Exception as exc:
+        return {
+            **_empty_response(query, mode, started),
+            "error": str(exc),
+        }
     finally:
         _close_backend(store, owned)
 
