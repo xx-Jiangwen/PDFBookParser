@@ -286,6 +286,18 @@ class DatasetGenerationTest(unittest.TestCase):
         class BrokenGateway(FakeGenerationGateway):
             def _chat_json(self, messages, model, purpose, **kwargs):
                 self.calls["llm"] += 1
+                self.call_records.append(
+                    {
+                        "purpose": purpose,
+                        "channel": "llm",
+                        "prompt": messages,
+                        "response": None,
+                        "usage": None,
+                        "error": (
+                            "HTTP 403 AllocationQuota.FreeTierOnly"
+                        ),
+                    }
+                )
                 return None
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -304,6 +316,12 @@ class DatasetGenerationTest(unittest.TestCase):
             first = generate_dataset(**options)
             second = generate_dataset(**options)
             self.assertEqual(first["stats"]["kept"], 0)
+            self.assertTrue(first["stats"]["incomplete"])
+            self.assertEqual(
+                first["stats"]["incomplete_reason"],
+                "AllocationQuota.FreeTierOnly",
+            )
+            self.assertEqual(list(Path(options["cache_dir"]).glob("*.json")), [])
             self.assertEqual(second["stats"]["cache_hits"], 0)
             self.assertEqual(gateway.calls["llm"], 2)
 
@@ -323,6 +341,55 @@ class DatasetGenerationTest(unittest.TestCase):
             self.assertFalse(record["cache_hit"])
             self.assertIsNotNone(
                 json.loads(path.read_text(encoding="utf-8"))["parsed"]
+            )
+
+    def test_unparsable_schema_is_not_cached(self):
+        class InvalidGateway(FakeGenerationGateway):
+            def _chat_json(self, messages, model, purpose, **kwargs):
+                self.calls["llm"] += 1
+                return {"unexpected": True}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            gateway = InvalidGateway()
+            cache = PromptCache(temporary, gateway)
+            parsed, _record = cache.get_or_create(
+                model="fake-model",
+                messages=[{"role": "user", "content": "合成提示词"}],
+                purpose="检索评测问题生成",
+            )
+            self.assertEqual(parsed, {"unexpected": True})
+            self.assertEqual(list(cache.directory.glob("*.json")), [])
+
+    def test_resume_preserves_questions_when_model_changes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            gateway = FakeGenerationGateway()
+            output = str(Path(temporary) / "book.qa.json")
+            options = {
+                "backend": FakeBackend(),
+                "backend_name": "fake",
+                "gateway": gateway,
+                "config": gateway.config,
+                "book_id": "book",
+                "target_chunks": 1,
+                "seed": 1,
+                "cache_dir": str(Path(temporary) / "cache"),
+                "out_path": output,
+            }
+            first = generate_dataset(**options)
+            self.assertEqual(first["stats"]["kept"], 1)
+            gateway.config.llm_model = "new-model"
+            gateway.calls["llm"] = 0
+            resumed = generate_dataset(**options)
+            self.assertEqual(gateway.calls["llm"], 0)
+            self.assertEqual(resumed["stats"]["resumed_questions"], 1)
+            self.assertEqual(
+                resumed["questions"][0]["generation_model"],
+                "fake-model",
+            )
+            self.assertEqual(resumed["generation_model"], "new-model")
+            self.assertEqual(
+                resumed["generation_models"],
+                ["fake-model"],
             )
 
     def test_review_is_stratified_and_reports_acceptance(self):
@@ -544,6 +611,88 @@ class MetricsTest(unittest.TestCase):
             )
         self.assertNotEqual(index_fingerprint(chunks), "wrong")
 
+    def test_incomplete_dataset_is_excluded_from_comparisons(self):
+        backend = FakeBackend()
+        chunks, _ = collect_book_chunks(backend, "book")
+        fingerprint = index_fingerprint(chunks)
+        base_question = {
+            "type": "natural",
+            "text": "加速度与什么有关",
+            "overlap": 0.1,
+            "status": "accepted",
+            "gold": {
+                "chunk_id": "book:2:0",
+                "node_id": "book:2",
+                "path": ["第一章", "第一节"],
+                "page_start": 3,
+                "page_end": 3,
+            },
+        }
+        complete = {
+            "book_id": "book",
+            "index_fingerprint": fingerprint,
+            "questions": [{**base_question, "qid": "book:q0001"}],
+        }
+        incomplete = {
+            "book_id": "book",
+            "index_fingerprint": fingerprint,
+            "stats": {
+                "incomplete": True,
+                "incomplete_reason": "AllocationQuota.FreeTierOnly",
+            },
+            "questions": [{**base_question, "qid": "book:q9999"}],
+        }
+        hit = {
+            "rank": 1,
+            "score": 1.0,
+            "book": {"book_id": "book", "title": "Book"},
+            "chunk": {
+                "chunk_id": "book:2:0",
+                "text": "合成正文",
+                "page_start": 3,
+                "page_end": 3,
+            },
+            "location": {
+                "node_id": "book:2",
+                "title": "第一节",
+                "level": 2,
+                "breadcrumb": "第一章 > 第一节",
+            },
+            "match": {"ranks": {"bm25": 1}, "terms": []},
+        }
+        searched = []
+
+        def fake_search(*args, **kwargs):
+            searched.append(kwargs["book_ids"])
+            return {"hits": [hit], "took_ms": 1}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch(
+                "pdfbookparser.retrieval_evaluation.search",
+                side_effect=fake_search,
+            ):
+                report = run_evaluation(
+                    [complete, incomplete],
+                    backends={"fake": backend},
+                    gateway=FakeGenerationGateway(),
+                    modes=["bm25"],
+                    include_unreviewed=True,
+                    ablation=False,
+                    judge_failures=False,
+                    judge_cap=0,
+                    seed=1,
+                    bootstrap_iterations=10,
+                    output_dir=temporary,
+                    cache_dir=str(Path(temporary) / "cache"),
+                )
+            markdown = (Path(temporary) / "report.md").read_text(
+                encoding="utf-8"
+            )
+        self.assertEqual(len(searched), 1)
+        self.assertFalse(report["datasets"][1]["included_in_comparison"])
+        self.assertIn("未纳入主表", markdown)
+        self.assertIn("AllocationQuota.FreeTierOnly", markdown)
+
     def test_judge_cache_and_cap(self):
         class JudgeGateway(FakeGenerationGateway):
             def _chat_json(self, messages, model, purpose, **kwargs):
@@ -647,6 +796,58 @@ class MetricsTest(unittest.TestCase):
                 encoding="utf-8"
             ).splitlines()
             self.assertEqual(len(calls), 2)
+
+        class UnavailableGateway(FakeGenerationGateway):
+            def _chat_json(self, messages, model, purpose, **kwargs):
+                self.calls["llm"] += 1
+                self.call_records.append(
+                    {
+                        "purpose": purpose,
+                        "channel": "llm",
+                        "prompt": messages,
+                        "response": None,
+                        "usage": None,
+                        "error": "HTTP 403 AllocationQuota.FreeTierOnly",
+                    }
+                )
+                return None
+
+        unavailable = UnavailableGateway()
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch(
+                "pdfbookparser.retrieval_evaluation.search",
+                side_effect=fake_search,
+            ):
+                result = run_evaluation(
+                    [dataset],
+                    backends={"fake": backend},
+                    gateway=unavailable,
+                    modes=["bm25", "hybrid_hier"],
+                    include_unreviewed=True,
+                    ablation=False,
+                    judge_failures=True,
+                    judge_cap=150,
+                    seed=1,
+                    bootstrap_iterations=10,
+                    output_dir=temporary,
+                    cache_dir=str(Path(temporary) / "cache"),
+                )
+            self.assertEqual(unavailable.calls["llm"], 1)
+            self.assertEqual(
+                result["judge"]["fake:bm25"]["loose_status"],
+                "not_computed",
+            )
+            self.assertIsNone(
+                result["judge"]["fake:bm25"]["loose_recall@3"]
+            )
+            self.assertEqual(
+                result["judge"]["fake:bm25"]["reason"],
+                "AllocationQuota.FreeTierOnly",
+            )
+            self.assertEqual(
+                list((Path(temporary) / "cache").glob("*.json")),
+                [],
+            )
 
 
 if __name__ == "__main__":

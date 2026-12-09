@@ -272,6 +272,28 @@ class PromptCache:
         )
         return _sha256(payload)
 
+    @staticmethod
+    def _cacheable(parsed: Any, purpose: str) -> bool:
+        if not isinstance(parsed, dict):
+            return False
+        if purpose == "检索评测问题生成":
+            questions = parsed.get("questions")
+            if not isinstance(questions, list) or len(questions) != 3:
+                return False
+            return all(
+                isinstance(question, dict)
+                and question.get("type")
+                in {"keyword", "natural", "paraphrase"}
+                and isinstance(question.get("text"), str)
+                for question in questions
+            )
+        if purpose == "检索评测问题校验":
+            results = parsed.get("results")
+            return isinstance(results, list) and bool(results)
+        if purpose == "检索评测失败判官":
+            return isinstance(parsed.get("answers_question"), bool)
+        return True
+
     def get_or_create(
         self,
         *,
@@ -293,6 +315,7 @@ class PromptCache:
                     "prompt": messages,
                     "response": cached.get("parsed"),
                     "usage": cached.get("usage") or {},
+                    "error": None,
                 }
         with self._lock:
             self.cache_misses += 1
@@ -304,6 +327,7 @@ class PromptCache:
         )
         usage: Dict[str, int] = {}
         response_text = None
+        error = None
         for record in reversed(self.gateway.call_records[records_before:]):
             if (
                 record.get("purpose") == purpose
@@ -311,8 +335,9 @@ class PromptCache:
             ):
                 usage = record.get("usage") or {}
                 response_text = record.get("response")
+                error = record.get("error")
                 break
-        if parsed is not None:
+        if self._cacheable(parsed, purpose):
             path.write_text(
                 json.dumps(
                     {
@@ -333,6 +358,7 @@ class PromptCache:
             "prompt": messages,
             "response": response_text,
             "usage": usage,
+            "error": error,
         }
 
 
@@ -424,9 +450,45 @@ def generate_dataset(
         config.llm_temperature = float(gen_temperature)
     chunks, eligible = collect_book_chunks(backend, book_id)
     sampled = sample_chunks_by_chapter(eligible, target_chunks, seed)
+    sampled_ids = {chunk["chunk_id"] for chunk in sampled}
+    previous: Dict[str, Any] = {}
+    previous_path = Path(out_path)
+    if previous_path.exists():
+        loaded_previous = json.loads(previous_path.read_text(encoding="utf-8"))
+        if (
+            isinstance(loaded_previous, dict)
+            and loaded_previous.get("book_id") == book_id
+        ):
+            previous = loaded_previous
+    previous_model = str(
+        previous.get("generation_model")
+        or previous.get("model")
+        or ""
+    )
+    resumed_retained = []
+    resumed_chunks = set()
+    for question in previous.get("questions", []):
+        chunk_id = (question.get("gold") or {}).get("chunk_id")
+        if (
+            not chunk_id
+            or chunk_id not in sampled_ids
+            or question.get("status") == "rejected"
+        ):
+            continue
+        item = json.loads(json.dumps(question, ensure_ascii=False))
+        item["generation_model"] = (
+            item.get("generation_model") or previous_model
+        )
+        item["validation_model"] = (
+            item.get("validation_model")
+            or previous.get("validation_model")
+            or previous_model
+        )
+        resumed_retained.append(item)
+        resumed_chunks.add(chunk_id)
+    previous_stats = previous.get("stats") or {}
     fingerprint = index_fingerprint(chunks)
     cache = PromptCache(cache_dir, gateway)
-    cache_records: List[Dict[str, Any]] = []
 
     def process_chunk(chunk: Mapping[str, Any]) -> List[Dict[str, Any]]:
         generated, generation_call = cache.get_or_create(
@@ -440,7 +502,14 @@ def generate_dataset(
             else generated
         )
         if not isinstance(questions, list):
-            return [{"chunk": dict(chunk), "calls": [generation_call], "questions": []}]
+            return [
+                {
+                    "chunk": dict(chunk),
+                    "calls": [generation_call],
+                    "questions": [],
+                    "failed": True,
+                }
+            ]
         normalized_questions = [
             question
             for question in questions
@@ -453,6 +522,7 @@ def generate_dataset(
                     "calls": [generation_call],
                     "questions": [],
                     "generated_count": 0,
+                    "failed": True,
                 }
             ]
         validation, validation_call = cache.get_or_create(
@@ -461,6 +531,7 @@ def generate_dataset(
             purpose="检索评测问题校验",
         )
         validations = _validation_map(validation, len(normalized_questions))
+        validation_failed = not validations
         seen: set = set()
         kept = []
         for index, question in enumerate(normalized_questions):
@@ -479,6 +550,10 @@ def generate_dataset(
                 "calls": [generation_call, validation_call],
                 "questions": kept,
                 "generated_count": len(normalized_questions),
+                "failed": (
+                    validation_failed
+                    or len(normalized_questions) < 3
+                ),
             }
         ]
 
@@ -487,6 +562,7 @@ def generate_dataset(
         futures = {
             executor.submit(process_chunk, chunk): chunk
             for chunk in sampled
+            if chunk["chunk_id"] not in resumed_chunks
         }
         for future in as_completed(futures):
             results.extend(future.result())
@@ -496,6 +572,7 @@ def generate_dataset(
         for index, chunk in enumerate(sampled)
     }
     results.sort(key=lambda item: chunk_order[item["chunk"]["chunk_id"]])
+    new_retained: List[Dict[str, Any]] = []
     dropped = {
         "not_answerable": 0,
         "not_self_contained": 0,
@@ -503,10 +580,12 @@ def generate_dataset(
         "rule": 0,
         "duplicate": 0,
     }
-    retained: List[Dict[str, Any]] = []
-    generated = 0
+    generated = len(resumed_retained)
+    failed_responses = 0
     for result in results:
         chunk = result["chunk"]
+        if result.get("failed"):
+            failed_responses += 1
         generated += result.get("generated_count", len(result["questions"]))
         for row in result["questions"]:
             question = row["question"]
@@ -531,7 +610,7 @@ def generate_dataset(
             if specific < 2:
                 dropped["too_generic"] += 1
                 continue
-            retained.append(
+            new_retained.append(
                 {
                     "type": question["type"],
                     "text": question["text"].strip(),
@@ -550,16 +629,49 @@ def generate_dataset(
                         str(chunk.get("text") or ""),
                     ),
                     "status": "auto",
+                    "generation_model": config.llm_model,
+                    "validation_model": config.llm_model,
                 }
             )
+    retained = resumed_retained + new_retained
+    retained.sort(
+        key=lambda item: chunk_order[item["gold"]["chunk_id"]]
+    )
     for index, question in enumerate(retained, 1):
         question["qid"] = "%s:q%04d" % (book_id, index)
+    error_text = " ".join(
+        str(record.get("error") or "")
+        for record in gateway.call_records
+    )
+    incomplete_reason = None
+    if "AllocationQuota.FreeTierOnly" in error_text:
+        incomplete_reason = "AllocationQuota.FreeTierOnly"
+    elif failed_responses:
+        incomplete_reason = "模型调用失败或返回内容不完整"
+    generation_models = sorted(
+        {
+            str(question.get("generation_model") or "")
+            for question in retained
+            if question.get("generation_model")
+        }
+    )
+    validation_models = sorted(
+        {
+            str(question.get("validation_model") or "")
+            for question in retained
+            if question.get("validation_model")
+        }
+    )
     dataset = {
         "book_id": book_id,
         "backend": backend_name,
         "index_fingerprint": fingerprint,
         "seed": seed,
         "model": config.llm_model,
+        "generation_model": config.llm_model,
+        "validation_model": config.llm_model,
+        "generation_models": generation_models,
+        "validation_models": validation_models,
         "prompt_version": PROMPT_VERSION,
         "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "stats": {
@@ -573,6 +685,11 @@ def generate_dataset(
             "dropped_by": dropped,
             "cache_hits": cache.cache_hits,
             "cache_misses": cache.cache_misses,
+            "failed_responses": failed_responses,
+            "resumed_chunks": len(resumed_chunks),
+            "resumed_questions": len(resumed_retained),
+            "incomplete": incomplete_reason is not None,
+            "incomplete_reason": incomplete_reason,
         },
         "questions": retained,
     }
@@ -996,25 +1113,51 @@ def run_evaluation(
     started = time.monotonic()
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    selected_questions = []
     dataset_info = []
+    evaluation_datasets = []
     for dataset in datasets:
         questions, has_auto = _dataset_questions(
             dataset,
             include_unreviewed=include_unreviewed,
         )
-        selected_questions.extend(questions)
+        incomplete = bool((dataset.get("stats") or {}).get("incomplete"))
+        if not incomplete:
+            evaluation_datasets.append(dataset)
         dataset_info.append(
             {
                 "book_id": dataset["book_id"],
                 "questions": len(questions),
                 "has_unreviewed": has_auto,
+                "included_in_comparison": not incomplete,
+                "incomplete": incomplete,
+                "incomplete_reason": (
+                    dataset.get("stats") or {}
+                ).get("incomplete_reason"),
                 "fingerprint": dataset.get("index_fingerprint"),
                 "model": dataset.get("model"),
+                "generation_model": dataset.get(
+                    "generation_model",
+                    dataset.get("model"),
+                ),
+                "validation_model": dataset.get(
+                    "validation_model",
+                    dataset.get("model"),
+                ),
+                "generation_models": dataset.get(
+                    "generation_models",
+                    [dataset.get("model")],
+                ),
+                "validation_models": dataset.get(
+                    "validation_models",
+                    [dataset.get("model")],
+                ),
                 "seed": dataset.get("seed"),
                 "prompt_version": dataset.get("prompt_version"),
+                "generation_stats": dataset.get("stats") or {},
             }
         )
+    if not evaluation_datasets:
+        raise ValueError("没有完整数据集可用于检索评测")
     rows_by_run: Dict[str, List[Dict[str, Any]]] = {}
     all_rows: List[Dict[str, Any]] = []
     for backend_name, backend in backends.items():
@@ -1033,8 +1176,21 @@ def run_evaluation(
     call_records_before = len(gateway.call_records)
     query_took: List[float] = []
     node_cache: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = {}
+    query_texts = sorted(
+        {
+            question["text"]
+            for dataset in evaluation_datasets
+            for question in _dataset_questions(
+                dataset,
+                include_unreviewed=include_unreviewed,
+            )[0]
+        }
+    )
+    embed_queries = getattr(gateway, "embed", None)
+    if query_texts and callable(embed_queries):
+        embed_queries(query_texts)
     for backend_name, backend in backends.items():
-        for dataset in datasets:
+        for dataset in evaluation_datasets:
             questions, _ = _dataset_questions(
                 dataset,
                 include_unreviewed=include_unreviewed,
@@ -1195,7 +1351,7 @@ def run_evaluation(
             rows = []
             for name, options in _ablation_variants():
                 option_rows = []
-                for dataset in datasets:
+                for dataset in evaluation_datasets:
                     questions, _ = _dataset_questions(
                         dataset,
                         include_unreviewed=include_unreviewed,
@@ -1239,23 +1395,38 @@ def run_evaluation(
     judge_calls: List[Dict[str, Any]] = []
     if judge_failures:
         cache = PromptCache(cache_dir, gateway)
+        judge_blocked_reason = None
         for backend_name in backends:
             for mode in ("bm25", "hybrid_hier"):
                 if mode not in modes:
                     continue
                 calls = 0
-                strict_values = []
-                loose_values = []
-                for row in rows_by_run["%s:%s" % (backend_name, mode)]:
-                    strict_values.append(
-                        float(
-                            row["metrics"]["section_recall"]["recall@3"]
-                        )
-                    )
-                    loose = float(
-                        row["metrics"]["section_recall"]["recall@3"]
-                    )
-                    if not loose and row["hits"] and calls < judge_cap:
+                rows = rows_by_run["%s:%s" % (backend_name, mode)]
+                strict_values = [
+                    float(row["metrics"]["section_recall"]["recall@3"])
+                    for row in rows
+                ]
+                loose_values = list(strict_values)
+                missing = [
+                    (index, row)
+                    for index, (row, value) in enumerate(zip(rows, strict_values))
+                    if not value and row["hits"]
+                ]
+                computed = True
+                reason = None
+                if judge_blocked_reason:
+                    computed = False
+                    reason = judge_blocked_reason
+                elif judge_cap == 0 and missing:
+                    computed = False
+                    reason = "judge_cap_reached"
+                else:
+                    pending = missing[: max(0, judge_cap - calls)]
+                    if len(pending) < len(missing):
+                        reason = "judge_cap_reached"
+
+                    def judge_one(item):
+                        index, row = item
                         parsed, record = cache.get_or_create(
                             model=gateway.config.llm_model,
                             messages=_judge_messages(
@@ -1264,16 +1435,57 @@ def run_evaluation(
                             ),
                             purpose="检索评测失败判官",
                         )
+                        return index, row, parsed, record
+
+                    def apply_judge_result(result) -> bool:
+                        nonlocal calls, computed, reason, judge_blocked_reason
+                        index, row, parsed, record = result
                         calls += 1
                         judge_calls.append(record)
-                        if isinstance(parsed, dict):
-                            row["judge"] = parsed
-                            if parsed.get("answers_question"):
-                                loose = 1.0
-                    loose_values.append(loose)
+                        if (
+                            not isinstance(parsed, dict)
+                            or not isinstance(
+                                parsed.get("answers_question"),
+                                bool,
+                            )
+                        ):
+                            computed = False
+                            error = str(record.get("error") or "")
+                            reason = (
+                                "AllocationQuota.FreeTierOnly"
+                                if "AllocationQuota.FreeTierOnly" in error
+                                else "judge_unavailable"
+                            )
+                            judge_blocked_reason = reason
+                            return False
+                        row["judge"] = parsed
+                        if parsed.get("answers_question"):
+                            loose_values[index] = 1.0
+                        return True
+
+                    if pending:
+                        available = apply_judge_result(
+                            judge_one(pending[0])
+                        )
+                        if available and len(pending) > 1:
+                            with ThreadPoolExecutor(
+                                max_workers=min(8, len(pending) - 1)
+                            ) as executor:
+                                futures = [
+                                    executor.submit(judge_one, item)
+                                    for item in pending[1:]
+                                ]
+                                for future in as_completed(futures):
+                                    apply_judge_result(future.result())
                 judge_results["%s:%s" % (backend_name, mode)] = {
                     "strict_recall@3": _mean(strict_values),
-                    "loose_recall@3": _mean(loose_values),
+                    "loose_recall@3": _mean(loose_values) if computed else None,
+                    "loose_status": (
+                        "not_computed"
+                        if not computed
+                        else ("capped" if reason else "computed")
+                    ),
+                    "reason": reason,
                     "judge_calls": calls,
                 }
 
@@ -1310,6 +1522,7 @@ def run_evaluation(
         "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "seed": seed,
         "datasets": dataset_info,
+        "judge_model": gateway.config.llm_model,
         "include_unreviewed": include_unreviewed,
         "main": main_tables,
         "by_book": by_book,
@@ -1396,30 +1609,19 @@ def render_retrieval_report(report: Mapping[str, Any]) -> str:
     question_count = sum(
         int(item.get("questions") or 0)
         for item in report.get("datasets", [])
+        if item.get("included_in_comparison", True)
     )
+    excluded = [
+        item
+        for item in report.get("datasets", [])
+        if not item.get("included_in_comparison", True)
+    ]
     lines = [
         title,
         "",
-        "- 数据集：%s" % "；".join(
-            "%s（%d 题，%s）" % (
-                item.get("book_id"),
-                int(item.get("questions") or 0),
-                "含未审核题" if item.get("has_unreviewed") else "已审核题",
-            )
-            for item in report.get("datasets", [])
-        ),
-        "- 生成模型：%s；种子：%s" % (
-            " / ".join(
-                sorted(
-                    {
-                        str(item.get("model"))
-                        for item in report.get("datasets", [])
-                        if item.get("model")
-                    }
-                )
-            )
-            or "—",
+        "- 种子：%s；失败判官模型：%s" % (
             report.get("seed"),
+            report.get("judge_model") or "—",
         ),
         "- 提示词版本：%s" % (
             " / ".join(
@@ -1434,9 +1636,59 @@ def render_retrieval_report(report: Mapping[str, Any]) -> str:
             or "—"
         ),
         "",
-        "## 摘要结论",
-        "",
     ]
+    for item in report.get("datasets", []):
+        stats = item.get("generation_stats") or {}
+        generated = int(stats.get("generated") or 0)
+        kept = int(stats.get("kept") or item.get("questions") or 0)
+        dropped = sum(
+            int(value or 0)
+            for value in (stats.get("dropped_by") or {}).values()
+        )
+        kept_ratio = kept / float(generated) if generated else None
+        lines.append(
+            "- %s：保留 %d / 生成 %d（%s），丢弃 %d；生成模型 %s；校验模型 %s；%s" % (
+                item.get("book_id"),
+                kept,
+                generated,
+                _fmt(kept_ratio, 3),
+                dropped,
+                " / ".join(
+                    str(model)
+                    for model in (item.get("generation_models") or [])
+                    if model
+                )
+                or "—",
+                " / ".join(
+                    str(model)
+                    for model in (item.get("validation_models") or [])
+                    if model
+                )
+                or "—",
+                (
+                    "不完整，已排除：%s" % item.get("incomplete_reason")
+                    if item.get("incomplete")
+                    else (
+                        "含未审核题"
+                        if item.get("has_unreviewed")
+                        else "已审核题"
+                    )
+                ),
+            )
+        )
+    if report.get("datasets"):
+        lines.append("")
+    lines.extend(["## 摘要结论", ""])
+    if excluded:
+        lines.extend(
+            [
+                "以下数据集不完整，未纳入主表、显著性检验、消融和失败统计：%s。" % "、".join(
+                    str(item.get("book_id"))
+                    for item in excluded
+                ),
+                "",
+            ]
+        )
     if main:
         best = max(
             main,
@@ -1480,10 +1732,60 @@ def render_retrieval_report(report: Mapping[str, Any]) -> str:
         [
             "数据集问题数：%d；后端方式数：%d。" % (question_count, len(main)),
             "",
-            "## 主表",
-            "",
         ]
     )
+    by_book = report.get("by_book", {})
+    if by_book:
+        book_ids = sorted(
+            {
+                book_id
+                for values in by_book.values()
+                for book_id in values
+            }
+        )
+        lines.extend(
+            [
+                "## 分书结果（主视图）",
+                "",
+                "| 方式 | 书 | 节 R@1 | 节 R@3 | 页 R@3 | 块 R@3 | 近失@3 |",
+                "|---|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row in main:
+            for book_id in book_ids:
+                metrics = by_book.get(row["name"], {}).get(book_id)
+                if not metrics:
+                    continue
+                lines.append(
+                    "| %s | %s | %s | %s | %s | %s | %s |" % (
+                        row["name"],
+                        book_id,
+                        _fmt(metrics["section"].get("recall@1")),
+                        _fmt(metrics["section"].get("recall@3")),
+                        _fmt(metrics["page"].get("recall@3")),
+                        _fmt(metrics["block"].get("recall@3")),
+                        _fmt(metrics.get("near_miss@3")),
+                    )
+                )
+        lines.append("")
+    generator_names = sorted(
+        {
+            str(model)
+            for item in report.get("datasets", [])
+            if item.get("included_in_comparison", True)
+            for model in (item.get("generation_models") or [])
+            if model
+        }
+    )
+    lines.extend(["## 合并主表", ""])
+    if len(generator_names) > 1:
+        lines.extend(
+            [
+                "> 此表混合了不同生成模型：%s；跨书比较应优先参考上面的分书结果。"
+                % "、".join(generator_names),
+                "",
+            ]
+        )
     run_names = [row["name"] for row in main]
     for section_title, metrics in (
         ("节命中", ("recall@1", "recall@3", "recall@5", "recall@10", "mrr@10", "ndcg@3")),
@@ -1523,41 +1825,6 @@ def render_retrieval_report(report: Mapping[str, Any]) -> str:
                     for row in main
                 )
             )
-        lines.append("")
-
-    by_book = report.get("by_book", {})
-    if by_book:
-        book_ids = sorted(
-            {
-                book_id
-                for values in by_book.values()
-                for book_id in values
-            }
-        )
-        lines.extend(
-            [
-                "## 分书结果",
-                "",
-                "| 方式 | 书 | 节 R@1 | 节 R@3 | 页 R@3 | 块 R@3 | 近失@3 |",
-                "|---|---|---:|---:|---:|---:|---:|",
-            ]
-        )
-        for row in main:
-            for book_id in book_ids:
-                metrics = by_book.get(row["name"], {}).get(book_id)
-                if not metrics:
-                    continue
-                lines.append(
-                    "| %s | %s | %s | %s | %s | %s | %s |" % (
-                        row["name"],
-                        book_id,
-                        _fmt(metrics["section"].get("recall@1")),
-                        _fmt(metrics["section"].get("recall@3")),
-                        _fmt(metrics["page"].get("recall@3")),
-                        _fmt(metrics["block"].get("recall@3")),
-                        _fmt(metrics.get("near_miss@3")),
-                    )
-                )
         lines.append("")
 
     lines.extend(
@@ -1859,6 +2126,8 @@ def retrieval_eval_main(argv: Optional[Sequence[str]] = None) -> int:
     gen.add_argument("--backend", choices=["es", "sqlite"])
     gen.add_argument("--out")
     gen.add_argument("--config")
+    gen.add_argument("--llm-model")
+    gen.add_argument("--llm-stream", choices=["auto", "true", "false"])
     gen.add_argument("--gen-temperature", type=float, default=0.5)
     gen.add_argument("--max-concurrency", type=int, default=4)
     gen.add_argument("--db", default="output/index/library.db")
@@ -1883,6 +2152,8 @@ def retrieval_eval_main(argv: Optional[Sequence[str]] = None) -> int:
     run.add_argument("--include-unreviewed", action="store_true")
     run.add_argument("--out", required=True)
     run.add_argument("--config")
+    run.add_argument("--llm-model")
+    run.add_argument("--llm-stream", choices=["auto", "true", "false"])
     run.add_argument("--seed", type=int, default=DEFAULT_SEED)
     run.add_argument("--bootstrap-iterations", type=int, default=2000)
     run.add_argument("--db", default="output/index/library.db")
@@ -2012,6 +2283,8 @@ def _config(args: argparse.Namespace) -> Config:
     return Config.load(
         config_path=args.config,
         overrides={
+            "llm_model": args.llm_model,
+            "llm_stream": args.llm_stream,
             "es_url": args.es_url,
             "es_api_key": args.es_api_key,
             "es_user": args.es_user,
