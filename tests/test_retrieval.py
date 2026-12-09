@@ -446,6 +446,8 @@ class MCPServerTest(unittest.TestCase):
                 "-m",
                 "pdfbookparser",
                 "mcp",
+                "--backend",
+                "sqlite",
                 "--db",
                 self.db,
             ],
@@ -462,9 +464,14 @@ class MCPServerTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in responses], [1, 2, 3])
 
     def test_es_backend_returns_clear_tool_error(self):
-        from pdfbookparser.retrieval.backend import create_backend
+        from pdfbookparser.retrieval.es_backend import ElasticsearchBackend
 
-        backend = create_backend("es", self.db, create=False)
+        backend = ElasticsearchBackend(
+            config=Config(
+                es_url="http://127.0.0.1:1",
+                es_timeout=1,
+            )
+        )
         response = handle_message(
             {
                 "jsonrpc": "2.0",
@@ -476,7 +483,10 @@ class MCPServerTest(unittest.TestCase):
             backend=backend,
         )
         self.assertTrue(response["result"]["isError"])
-        self.assertIn("尚未实现", response["result"]["structuredContent"]["error"])
+        self.assertIn(
+            "Elasticsearch",
+            response["result"]["structuredContent"]["error"],
+        )
 
 
 class RetrievalCliTest(unittest.TestCase):
@@ -489,6 +499,8 @@ class RetrievalCliTest(unittest.TestCase):
                     "-m",
                     "pdfbookparser",
                     "index",
+                    "--backend",
+                    "sqlite",
                     "--input",
                     str(_FIXTURE),
                     "--book-id",
@@ -511,6 +523,8 @@ class RetrievalCliTest(unittest.TestCase):
                     "pdfbookparser",
                     "search",
                     "牛顿",
+                    "--backend",
+                    "sqlite",
                     "--db",
                     db,
                     "--mode",
@@ -525,7 +539,16 @@ class RetrievalCliTest(unittest.TestCase):
             self.assertEqual(search_process.returncode, 0, search_process.stderr)
             self.assertTrue(json.loads(search_process.stdout)["hits"])
             library_process = subprocess.run(
-                [sys.executable, "-m", "pdfbookparser", "library", "--db", db],
+                [
+                    sys.executable,
+                    "-m",
+                    "pdfbookparser",
+                    "library",
+                    "--backend",
+                    "sqlite",
+                    "--db",
+                    db,
+                ],
                 text=True,
                 capture_output=True,
                 timeout=10,
@@ -538,6 +561,8 @@ class RetrievalCliTest(unittest.TestCase):
                     "-m",
                     "pdfbookparser",
                     "toc",
+                    "--backend",
+                    "sqlite",
                     "--db",
                     db,
                     "--book-id",
@@ -559,6 +584,8 @@ class RetrievalCliTest(unittest.TestCase):
                 "library",
                 "--backend",
                 "es",
+                "--es-url",
+                "http://127.0.0.1:1",
                 "--db",
                 "/tmp/not-used",
             ],
@@ -568,7 +595,7 @@ class RetrievalCliTest(unittest.TestCase):
             check=False,
         )
         self.assertEqual(process.returncode, 1)
-        self.assertIn("Elasticsearch 后端尚未实现", process.stderr)
+        self.assertIn("Elasticsearch", process.stderr)
 
 
 if __name__ == "__main__":

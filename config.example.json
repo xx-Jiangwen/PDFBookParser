@@ -46,5 +46,13 @@
   "max_concurrency": 4,
   "llm_max_retries": 2,
   "toc_chunk_pages": 3,
-  "artifacts_dir": null
+  "artifacts_dir": null,
+  "es_url": "http://127.0.0.1:9200",
+  "es_api_key": "",
+  "es_user": "",
+  "es_password": "",
+  "es_index_prefix": "pdfbp",
+  "es_analyzer": "auto",
+  "es_timeout": 30.0,
+  "retrieval_backend": "es"
 }

@@ -10,7 +10,7 @@ from typing import Any, Dict, Optional
 
 from ..config import Config
 from ..llm import ModelGateway
-from .backend import RetrievalBackend, create_backend
+from .backend import RetrievalBackend, select_backend
 from .search import get_toc, list_books, read_section, search
 from .store import DEFAULT_DB
 
@@ -112,20 +112,25 @@ def _call_tool(
     db: str,
     gateway: Optional[ModelGateway],
     backend: Optional[RetrievalBackend],
+    backend_warning: Optional[str],
 ) -> Dict[str, Any]:
     try:
         if name == "list_books":
-            return _tool_result({"books": list_books(db, backend=backend)})
+            return _tool_result({
+                "books": list_books(db, backend=backend),
+                "warnings": [backend_warning] if backend_warning else [],
+            })
         if name == "get_toc":
-            return _tool_result(
-                get_toc(
+            result = get_toc(
                     db,
                     _require_string(arguments, "book_id"),
                     node_id=arguments.get("node_id"),
                     max_depth=arguments.get("max_depth"),
                     backend=backend,
                 )
-            )
+            if backend_warning:
+                result["warnings"] = [backend_warning]
+            return _tool_result(result)
         if name == "search":
             query = _require_string(arguments, "query")
             book_id = arguments.get("book_id")
@@ -145,10 +150,11 @@ def _call_tool(
             )
             if result.get("error"):
                 raise ValueError(result["error"])
+            if backend_warning:
+                result.setdefault("warnings", []).insert(0, backend_warning)
             return _tool_result(result)
         if name == "read_section":
-            return _tool_result(
-                read_section(
+            result = read_section(
                     db,
                     _require_string(arguments, "node_id"),
                     include_descendants=bool(
@@ -157,7 +163,9 @@ def _call_tool(
                     max_chars=int(arguments.get("max_chars", 12000)),
                     backend=backend,
                 )
-            )
+            if backend_warning:
+                result["warnings"] = [backend_warning]
+            return _tool_result(result)
         return _tool_error("未知工具：%s" % name)
     except Exception as exc:
         return _tool_error(str(exc))
@@ -169,6 +177,7 @@ def handle_message(
     db: str = DEFAULT_DB,
     gateway: Optional[ModelGateway] = None,
     backend: Optional[RetrievalBackend] = None,
+    backend_warning: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Handle one JSON-RPC message and return a response when required."""
     if not isinstance(message, dict):
@@ -223,6 +232,7 @@ def handle_message(
                 db=db,
                 gateway=gateway,
                 backend=backend,
+                backend_warning=backend_warning,
             )
         return {
             "jsonrpc": "2.0",
@@ -236,10 +246,27 @@ def handle_message(
     }
 
 
-def serve_stdio(db: str, config: Config, backend_name: str = "sqlite") -> int:
+def serve_stdio(
+    db: str,
+    config: Config,
+    backend_name: str = "es",
+    *,
+    explicit_backend: bool = False,
+) -> int:
     """Serve newline-delimited JSON-RPC on stdin/stdout."""
     gateway = ModelGateway(config)
-    backend = create_backend(backend_name, db, create=False)
+    try:
+        selection = select_backend(
+            backend_name,
+            db,
+            config=config,
+            explicit=explicit_backend,
+            create=False,
+        )
+    except Exception as exc:
+        print("MCP 启动失败: %s" % exc, file=sys.stderr)
+        return 1
+    backend = selection.backend
     try:
         for raw_line in sys.stdin:
             line = raw_line.strip()
@@ -260,6 +287,7 @@ def serve_stdio(db: str, config: Config, backend_name: str = "sqlite") -> int:
                         db=db,
                         gateway=gateway,
                         backend=backend,
+                        backend_warning=selection.warning,
                     )
                 except Exception as exc:
                     _LOG.exception("MCP message handling failed")
@@ -282,18 +310,36 @@ def mcp_main(argv: Optional[list] = None) -> int:
         description="通过 stdio 提供结构感知检索 MCP 服务",
     )
     parser.add_argument("--db", default=DEFAULT_DB)
-    parser.add_argument("--backend", choices=["sqlite", "es"], default="sqlite")
+    parser.add_argument("--backend", choices=["sqlite", "es"])
     parser.add_argument("--config", default=None)
+    parser.add_argument("--es-url")
+    parser.add_argument("--es-api-key")
+    parser.add_argument("--es-user")
+    parser.add_argument("--es-password")
+    parser.add_argument("--es-index-prefix")
+    parser.add_argument("--es-analyzer", choices=["auto", "ik", "cjk"])
+    parser.add_argument("--es-timeout", type=float)
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.WARNING,
         stream=sys.stderr,
         format="%(levelname)s %(name)s %(message)s",
     )
-    if args.config:
-        config = Config.load(config_path=args.config)
-    else:
-        config = Config()
-        config.apply_env()
-        config.normalize()
-    return serve_stdio(args.db, config, backend_name=args.backend)
+    config = Config.load(
+        config_path=args.config,
+        overrides={
+            "es_url": args.es_url,
+            "es_api_key": args.es_api_key,
+            "es_user": args.es_user,
+            "es_password": args.es_password,
+            "es_index_prefix": args.es_index_prefix,
+            "es_analyzer": args.es_analyzer,
+            "es_timeout": args.es_timeout,
+        },
+    )
+    return serve_stdio(
+        args.db,
+        config,
+        backend_name=args.backend or config.retrieval_backend,
+        explicit_backend=args.backend is not None,
+    )

@@ -30,7 +30,7 @@ class RetrievalHttpTest(unittest.TestCase):
         )
         cls.server = _BookServer(
             ("127.0.0.1", 0),
-            Config(),
+            Config(retrieval_backend="sqlite"),
             index_db=cls.db,
         )
         cls.thread = threading.Thread(
@@ -103,7 +103,7 @@ class MissingRetrievalDatabaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             server = _BookServer(
                 ("127.0.0.1", 0),
-                Config(),
+                Config(retrieval_backend="sqlite"),
                 index_db=str(Path(temporary) / "missing.db"),
             )
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -123,9 +123,14 @@ class MissingRetrievalDatabaseTest(unittest.TestCase):
     def test_es_backend_returns_clear_error(self):
         server = _BookServer(
             ("127.0.0.1", 0),
-            Config(),
+            Config(
+                retrieval_backend="es",
+                es_url="http://127.0.0.1:1",
+                es_timeout=1,
+            ),
             index_db="/tmp/es-index-not-required",
             retrieval_backend="es",
+            retrieval_backend_explicit=True,
         )
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -135,7 +140,7 @@ class MissingRetrievalDatabaseTest(unittest.TestCase):
                 urlopen(url, timeout=3)
             self.assertEqual(error.exception.code, 400)
             payload = json.loads(error.exception.read().decode("utf-8"))
-            self.assertIn("Elasticsearch 后端尚未实现", payload["error"])
+            self.assertIn("Elasticsearch", payload["error"])
         finally:
             server.shutdown()
             server.server_close()

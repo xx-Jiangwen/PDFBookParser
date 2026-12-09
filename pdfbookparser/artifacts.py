@@ -362,6 +362,9 @@ def write_run_artifacts(
     safe_config = asdict(config)
     safe_config["llm_api_key"] = "***" if config.llm_api_key else ""
     safe_config["mineru_api_token"] = "***" if config.mineru_api_token else ""
+    safe_config["es_api_key"] = "***" if config.es_api_key else ""
+    safe_config["es_user"] = "***" if config.es_user else ""
+    safe_config["es_password"] = "***" if config.es_password else ""
     calls_by_purpose: Dict[str, int] = {}
     token_usage: Dict[str, int] = {}
     for call in gateway.call_records:

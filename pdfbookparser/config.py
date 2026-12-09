@@ -81,6 +81,14 @@ _ENV_MAP = {
     "PDFBP_EXPAND_TITLE_CANDIDATES": ("expand_title_candidates", _as_bool),
     "PDFBP_INCLUDE_NOISE": ("include_noise", _as_bool),
     "PDFBP_INCLUDE_BBOX": ("include_bbox", _as_bool),
+    "PDFBP_ES_URL": ("es_url", str),
+    "PDFBP_ES_API_KEY": ("es_api_key", str),
+    "PDFBP_ES_USER": ("es_user", str),
+    "PDFBP_ES_PASSWORD": ("es_password", str),
+    "PDFBP_ES_INDEX_PREFIX": ("es_index_prefix", str),
+    "PDFBP_ES_ANALYZER": ("es_analyzer", str),
+    "PDFBP_ES_TIMEOUT": ("es_timeout", _as_float),
+    "PDFBP_RETRIEVAL_BACKEND": ("retrieval_backend", str),
 }
 
 
@@ -127,6 +135,13 @@ class Config:
         gap_fill_recurring_min: 正文章节标题重复达到该次数时视为栏目，不再补目。
         expand_title_candidates: 是否把无 text_level 的短行标题（卷/章/附录等）纳入正文标题候选，默认开启。
         max_llm_pages: 页面分类最多调用 LLM 的页数，0 表示全部。
+        es_url: Elasticsearch HTTP 地址。
+        es_api_key: 可选 Elasticsearch API Key。
+        es_user / es_password: 可选 Basic Auth。
+        es_index_prefix: 本项目 ES 索引前缀，所有写操作必须匹配。
+        es_analyzer: ``auto`` / ``ik`` / ``cjk``。
+        es_timeout: Elasticsearch 请求超时。
+        retrieval_backend: 默认检索后端 ``es`` 或 ``sqlite``。
     """
 
     input_path: str = ""
@@ -182,6 +197,14 @@ class Config:
     llm_max_retries: int = 2
     toc_chunk_pages: int = 3
     artifacts_dir: Optional[str] = None
+    es_url: str = "http://127.0.0.1:9200"
+    es_api_key: str = ""
+    es_user: str = ""
+    es_password: str = ""
+    es_index_prefix: str = "pdfbp"
+    es_analyzer: str = "auto"
+    es_timeout: float = 30.0
+    retrieval_backend: str = "es"
 
     # ------------------------------------------------------------------ 能力判断
     @property
@@ -261,6 +284,21 @@ class Config:
         if self.toc_continuity_gap < 0:
             self.toc_continuity_gap = 0
         self.gap_fill_recurring_min = max(1, int(self.gap_fill_recurring_min))
+        self.es_url = (self.es_url or "http://127.0.0.1:9200").rstrip("/")
+        self.es_index_prefix = (
+            self.es_index_prefix or "pdfbp"
+        ).strip().lower()
+        if not self.es_index_prefix.replace("_", "").replace("-", "").isalnum():
+            raise ValueError("es_index_prefix 只能包含字母、数字、下划线和连字符")
+        self.es_analyzer = (self.es_analyzer or "auto").strip().lower()
+        if self.es_analyzer not in {"auto", "ik", "cjk"}:
+            raise ValueError("es_analyzer 必须是 auto、ik 或 cjk")
+        self.es_timeout = max(1.0, float(self.es_timeout))
+        self.retrieval_backend = (
+            self.retrieval_backend or "es"
+        ).strip().lower()
+        if self.retrieval_backend not in {"es", "sqlite"}:
+            raise ValueError("retrieval_backend 必须是 es 或 sqlite")
         if self.render_dpi <= 0:
             self.render_dpi = 120
         if self.max_page_chars <= 0:

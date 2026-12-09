@@ -20,7 +20,7 @@ from .version import __version__
 from .config import Config
 from .pipeline import parse_pdf_book
 from .retrieval.indexer import index_document, index_file
-from .retrieval.backend import create_backend
+from .retrieval.backend import create_backend, select_backend
 from .retrieval.search import get_toc, list_books, search
 from .retrieval.store import DEFAULT_DB
 
@@ -145,7 +145,7 @@ def build_retrieval_parser() -> argparse.ArgumentParser:
     index_parser.add_argument("--book-id")
     index_parser.add_argument("--title")
     index_parser.add_argument("--db", default=DEFAULT_DB)
-    index_parser.add_argument("--backend", choices=["sqlite", "es"], default="sqlite")
+    index_parser.add_argument("--backend", choices=["sqlite", "es", "both"])
     index_parser.add_argument("--replace", action="store_true")
     index_parser.add_argument("--no-embed", action="store_true")
     index_parser.add_argument("--embed-batch", type=int)
@@ -155,7 +155,7 @@ def build_retrieval_parser() -> argparse.ArgumentParser:
     search_parser.add_argument("query")
     search_parser.add_argument("--config")
     search_parser.add_argument("--db", default=DEFAULT_DB)
-    search_parser.add_argument("--backend", choices=["sqlite", "es"], default="sqlite")
+    search_parser.add_argument("--backend", choices=["sqlite", "es"])
     search_parser.add_argument("--top-k", type=int, default=5)
     search_parser.add_argument(
         "--mode",
@@ -178,30 +178,64 @@ def build_retrieval_parser() -> argparse.ArgumentParser:
 
     library_parser = subparsers.add_parser("library", help="列出已索引书籍")
     library_parser.add_argument("--db", default=DEFAULT_DB)
-    library_parser.add_argument("--backend", choices=["sqlite", "es"], default="sqlite")
+    library_parser.add_argument("--config")
+    library_parser.add_argument("--backend", choices=["sqlite", "es"])
     library_parser.add_argument("--json", action="store_true")
 
     toc_parser = subparsers.add_parser("toc", help="查看书籍目录")
     toc_parser.add_argument("--db", default=DEFAULT_DB)
-    toc_parser.add_argument("--backend", choices=["sqlite", "es"], default="sqlite")
+    toc_parser.add_argument("--config")
+    toc_parser.add_argument("--backend", choices=["sqlite", "es"])
     toc_parser.add_argument("--book-id", required=True)
     toc_parser.add_argument("--node-id")
     toc_parser.add_argument("--depth", type=int)
 
     mcp_parser = subparsers.add_parser("mcp", help="启动检索 MCP stdio 服务")
     mcp_parser.add_argument("--db", default=DEFAULT_DB)
-    mcp_parser.add_argument("--backend", choices=["sqlite", "es"], default="sqlite")
+    mcp_parser.add_argument("--backend", choices=["sqlite", "es"])
     mcp_parser.add_argument("--config")
+    migrate_parser = subparsers.add_parser("migrate", help="迁移 SQLite 索引到 ES")
+    migrate_parser.add_argument("--from", dest="source_backend", choices=["sqlite"], default="sqlite")
+    migrate_parser.add_argument("--to", dest="target_backend", choices=["es"], default="es")
+    migrate_parser.add_argument("--book-id", action="append")
+    migrate_parser.add_argument("--sqlite-db", default=DEFAULT_DB)
+    migrate_parser.add_argument("--replace", action="store_true")
+    migrate_parser.add_argument("--config")
+    for command_parser in (
+        index_parser,
+        search_parser,
+        library_parser,
+        toc_parser,
+        mcp_parser,
+        migrate_parser,
+    ):
+        command_parser.add_argument("--es-url")
+        command_parser.add_argument("--es-api-key")
+        command_parser.add_argument("--es-user")
+        command_parser.add_argument("--es-password")
+        command_parser.add_argument("--es-index-prefix")
+        command_parser.add_argument(
+            "--es-analyzer",
+            choices=["auto", "ik", "cjk"],
+        )
+        command_parser.add_argument("--es-timeout", type=float)
     return parser
 
 
-def _load_runtime_config(config_path: Optional[str]) -> Config:
-    if config_path:
-        return Config.load(config_path=config_path)
-    config = Config()
-    config.apply_env()
-    config.normalize()
-    return config
+def _load_runtime_config(args: argparse.Namespace) -> Config:
+    overrides = {
+        "es_url": getattr(args, "es_url", None),
+        "es_api_key": getattr(args, "es_api_key", None),
+        "es_user": getattr(args, "es_user", None),
+        "es_password": getattr(args, "es_password", None),
+        "es_index_prefix": getattr(args, "es_index_prefix", None),
+        "es_analyzer": getattr(args, "es_analyzer", None),
+        "es_timeout": getattr(args, "es_timeout", None),
+    }
+    return Config.load(
+        config_path=getattr(args, "config", None),
+        overrides=overrides,
+    )
 
 
 def _print_search_human(result: Dict[str, Any]) -> None:
@@ -236,37 +270,107 @@ def _print_search_human(result: Dict[str, Any]) -> None:
         print("\n结果已按 max_chars 截断。")
 
 
+def _select_runtime_backend(
+    args: argparse.Namespace,
+    config: Config,
+    *,
+    create: bool,
+):
+    kind = args.backend or config.retrieval_backend
+    return select_backend(
+        kind,
+        args.db,
+        config=config,
+        explicit=args.backend is not None,
+        create=create,
+    )
+
+
 def _run_retrieval_command(arguments: list) -> int:
     parser = build_retrieval_parser()
     args = parser.parse_args(arguments)
     command = args.retrieval_command
     try:
         if command == "index":
-            config = _load_runtime_config(args.config)
-            backend = create_backend(args.backend, args.db, create=True)
-            try:
-                summary = index_file(
-                    args.input,
-                    db_path=args.db,
-                    book_id=args.book_id,
-                    title=args.title,
-                    replace=args.replace,
-                    no_embed=args.no_embed,
-                    embed_batch_size=args.embed_batch,
-                    config=config,
-                    backend=backend,
-                )
-            finally:
-                if hasattr(backend, "close"):
-                    backend.close()
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
-            return 0
-        if command == "search":
-            config = _load_runtime_config(args.config)
+            config = _load_runtime_config(args)
+            kind = args.backend or config.retrieval_backend
+            with open(args.input, "r", encoding="utf-8") as stream:
+                document = json.load(stream)
             from .llm import ModelGateway
 
             gateway = ModelGateway(config)
-            backend = create_backend(args.backend, args.db, create=False)
+            backends = []
+            warnings = []
+            if kind == "both":
+                es_backend = create_backend(
+                    "es",
+                    args.db,
+                    create=True,
+                    config=config,
+                )
+                error = es_backend.availability_error()
+                if error:
+                    raise RuntimeError(error)
+                backends.append(("es", es_backend))
+                backends.append((
+                    "sqlite",
+                    create_backend(
+                        "sqlite",
+                        args.db,
+                        create=True,
+                        config=config,
+                    ),
+                ))
+            else:
+                selection = _select_runtime_backend(
+                    args,
+                    config,
+                    create=True,
+                )
+                backends.append((selection.kind, selection.backend))
+                if selection.warning:
+                    warnings.append(selection.warning)
+            summaries = []
+            try:
+                for backend_kind, backend in backends:
+                    summary = index_document(
+                        document,
+                        source_json=args.input,
+                        db_path=args.db,
+                        book_id=args.book_id,
+                        title=args.title,
+                        replace=args.replace,
+                        no_embed=args.no_embed,
+                        embed_batch_size=args.embed_batch,
+                        config=config,
+                        gateway=gateway,
+                        backend=backend,
+                        chunk_chars=args.chunk_chars,
+                    )
+                    summary["backend"] = backend_kind
+                    summaries.append(summary)
+            finally:
+                for _, backend in backends:
+                    if hasattr(backend, "close"):
+                        backend.close()
+            summary = (
+                summaries[0]
+                if len(summaries) == 1
+                else {"backends": summaries}
+            )
+            summary["warnings"] = warnings + list(summary.get("warnings") or [])
+            if warnings:
+                for warning in warnings:
+                    print("提示：%s" % warning, file=sys.stderr)
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
+        if command == "search":
+            config = _load_runtime_config(args)
+            from .llm import ModelGateway
+
+            gateway = ModelGateway(config)
+            selection = _select_runtime_backend(args, config, create=False)
+            backend = selection.backend
             try:
                 result = search(
                     args.db,
@@ -287,13 +391,20 @@ def _run_retrieval_command(arguments: list) -> int:
             finally:
                 if hasattr(backend, "close"):
                     backend.close()
+            if selection.warning:
+                result.setdefault("warnings", []).insert(0, selection.warning)
+                print("提示：%s" % selection.warning, file=sys.stderr)
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:
                 _print_search_human(result)
             return 0 if not result.get("error") else 1
         if command == "library":
-            backend = create_backend(args.backend, args.db, create=False)
+            config = _load_runtime_config(args)
+            selection = _select_runtime_backend(args, config, create=False)
+            backend = selection.backend
+            if selection.warning:
+                print("提示：%s" % selection.warning, file=sys.stderr)
             try:
                 books = list_books(args.db, backend=backend)
             finally:
@@ -316,7 +427,11 @@ def _run_retrieval_command(arguments: list) -> int:
                     )
             return 0
         if command == "toc":
-            backend = create_backend(args.backend, args.db, create=False)
+            config = _load_runtime_config(args)
+            selection = _select_runtime_backend(args, config, create=False)
+            backend = selection.backend
+            if selection.warning:
+                print("提示：%s" % selection.warning, file=sys.stderr)
             try:
                 result = get_toc(
                     args.db,
@@ -333,10 +448,48 @@ def _run_retrieval_command(arguments: list) -> int:
         if command == "mcp":
             from .retrieval.mcp_server import mcp_main
 
-            mcp_args = ["--db", args.db, "--backend", args.backend]
+            mcp_args = ["--db", args.db]
+            if args.backend:
+                mcp_args.extend(["--backend", args.backend])
             if args.config:
                 mcp_args.extend(["--config", args.config])
+            for name in (
+                "es_url",
+                "es_api_key",
+                "es_user",
+                "es_password",
+                "es_index_prefix",
+                "es_analyzer",
+                "es_timeout",
+            ):
+                value = getattr(args, name)
+                if value is not None:
+                    mcp_args.extend([
+                        "--" + name.replace("_", "-"),
+                        str(value),
+                    ])
             return mcp_main(mcp_args)
+        if command == "migrate":
+            from .retrieval.migration import migrate_sqlite_to_es
+
+            config = _load_runtime_config(args)
+            es_backend = create_backend(
+                "es",
+                args.sqlite_db,
+                create=False,
+                config=config,
+            )
+            try:
+                summary = migrate_sqlite_to_es(
+                    args.sqlite_db,
+                    es_backend,
+                    book_ids=args.book_id,
+                    replace=args.replace,
+                )
+            finally:
+                es_backend.close()
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
     except Exception as exc:
         print("检索命令失败: %s" % exc, file=sys.stderr)
         return 1
@@ -355,6 +508,7 @@ def main(argv: Optional[list] = None) -> int:
         "library",
         "toc",
         "mcp",
+        "migrate",
     }:
         return _run_retrieval_command(arguments)
 

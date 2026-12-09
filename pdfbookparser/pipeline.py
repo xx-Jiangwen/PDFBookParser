@@ -390,7 +390,13 @@ class PDFBookParser:
                 try:
                     writer = ArtifactWriter(
                         artifacts_dir,
-                        secrets=[config.llm_api_key, config.mineru_api_token],
+                        secrets=[
+                            config.llm_api_key,
+                            config.mineru_api_token,
+                            config.es_api_key,
+                            config.es_user,
+                            config.es_password,
+                        ],
                     )
                     write_run_artifacts(
                         writer=writer,

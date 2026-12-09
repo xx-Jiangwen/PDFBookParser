@@ -53,7 +53,7 @@ from .config import Config
 from .llm import ModelGateway
 from .mineru import detect_format
 from .pipeline import parse_pdf_book
-from .retrieval.backend import create_backend
+from .retrieval.backend import create_backend, select_backend
 from .retrieval.search import get_toc, list_books, read_section, search
 from .retrieval.store import DEFAULT_DB
 from .version import __version__
@@ -1118,7 +1118,7 @@ class _Handler(BaseHTTPRequestHandler):
             "index_db",
             os.path.join(_PROJECT_ROOT, DEFAULT_DB),
         )
-        backend_name = getattr(self.server, "retrieval_backend", "sqlite")
+        backend_name = getattr(self.server, "retrieval_backend", "es")
         if (
             backend_name == "sqlite"
             and (not path or not os.path.isfile(path))
@@ -1142,11 +1142,25 @@ class _Handler(BaseHTTPRequestHandler):
         db = self._index_database()
         if db is None:
             return
-        backend = create_backend(
-            getattr(self.server, "retrieval_backend", "sqlite"),
-            db,
-            create=False,
-        )
+        try:
+            selection = select_backend(
+                getattr(self.server, "retrieval_backend", "es"),
+                db,
+                config=self.base_config,
+                explicit=getattr(
+                    self.server,
+                    "retrieval_backend_explicit",
+                    False,
+                ),
+                create=False,
+            )
+        except Exception as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": str(exc)},
+            )
+            return
+        backend = selection.backend
         try:
             books = list_books(db, backend=backend)
         except Exception as exc:
@@ -1158,18 +1172,39 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             if hasattr(backend, "close"):
                 backend.close()
-        self._send_json(HTTPStatus.OK, {"ok": True, "books": books})
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "books": books,
+                "warnings": [selection.warning] if selection.warning else [],
+            },
+        )
 
     def _serve_search(self) -> None:
         db = self._index_database()
         if db is None:
             return
         params = self._query_params()
-        backend = create_backend(
-            getattr(self.server, "retrieval_backend", "sqlite"),
-            db,
-            create=False,
-        )
+        try:
+            selection = select_backend(
+                getattr(self.server, "retrieval_backend", "es"),
+                db,
+                config=self.base_config,
+                explicit=getattr(
+                    self.server,
+                    "retrieval_backend_explicit",
+                    False,
+                ),
+                create=False,
+            )
+        except Exception as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": str(exc)},
+            )
+            return
+        backend = selection.backend
         try:
             query = (params.get("q") or "").strip()
             if not query:
@@ -1211,6 +1246,8 @@ class _Handler(BaseHTTPRequestHandler):
                 {"ok": False, **result},
             )
             return
+        if selection.warning:
+            result.setdefault("warnings", []).insert(0, selection.warning)
         self._send_json(HTTPStatus.OK, {"ok": True, **result})
 
     def _serve_toc(self) -> None:
@@ -1218,11 +1255,25 @@ class _Handler(BaseHTTPRequestHandler):
         if db is None:
             return
         params = self._query_params()
-        backend = create_backend(
-            getattr(self.server, "retrieval_backend", "sqlite"),
-            db,
-            create=False,
-        )
+        try:
+            selection = select_backend(
+                getattr(self.server, "retrieval_backend", "es"),
+                db,
+                config=self.base_config,
+                explicit=getattr(
+                    self.server,
+                    "retrieval_backend_explicit",
+                    False,
+                ),
+                create=False,
+            )
+        except Exception as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": str(exc)},
+            )
+            return
+        backend = selection.backend
         try:
             book_id = (params.get("book_id") or "").strip()
             if not book_id:
@@ -1247,18 +1298,39 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             if hasattr(backend, "close"):
                 backend.close()
-        self._send_json(HTTPStatus.OK, {"ok": True, **result})
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                **result,
+                "warnings": [selection.warning] if selection.warning else [],
+            },
+        )
 
     def _serve_section(self) -> None:
         db = self._index_database()
         if db is None:
             return
         params = self._query_params()
-        backend = create_backend(
-            getattr(self.server, "retrieval_backend", "sqlite"),
-            db,
-            create=False,
-        )
+        try:
+            selection = select_backend(
+                getattr(self.server, "retrieval_backend", "es"),
+                db,
+                config=self.base_config,
+                explicit=getattr(
+                    self.server,
+                    "retrieval_backend_explicit",
+                    False,
+                ),
+                create=False,
+            )
+        except Exception as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": str(exc)},
+            )
+            return
+        backend = selection.backend
         try:
             node_id = (params.get("node_id") or "").strip()
             if not node_id:
@@ -1285,7 +1357,14 @@ class _Handler(BaseHTTPRequestHandler):
         finally:
             if hasattr(backend, "close"):
                 backend.close()
-        self._send_json(HTTPStatus.OK, {"ok": True, **result})
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                **result,
+                "warnings": [selection.warning] if selection.warning else [],
+            },
+        )
 
     def _send_file(self, path: str, content_type: str) -> None:
         with open(path, "rb") as stream:
@@ -1467,7 +1546,8 @@ class _BookServer(ThreadingHTTPServer):
         sample_path: Optional[str] = None,
         artifacts_roots: Optional[Sequence[str]] = None,
         index_db: Optional[str] = None,
-        retrieval_backend: str = "sqlite",
+        retrieval_backend: Optional[str] = None,
+        retrieval_backend_explicit: bool = False,
     ):
         super().__init__(address, _Handler)
         _Handler.offline = base_config.offline
@@ -1479,7 +1559,10 @@ class _BookServer(ThreadingHTTPServer):
         self.index_db = os.path.abspath(
             index_db or os.path.join(_PROJECT_ROOT, DEFAULT_DB)
         )
-        self.retrieval_backend = retrieval_backend
+        self.retrieval_backend = (
+            retrieval_backend or base_config.retrieval_backend
+        )
+        self.retrieval_backend_explicit = retrieval_backend_explicit
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1518,9 +1601,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--backend",
         choices=["sqlite", "es"],
-        default="sqlite",
+        default=None,
         help="结构化检索后端",
     )
+    parser.add_argument("--es-url")
+    parser.add_argument("--es-api-key")
+    parser.add_argument("--es-user")
+    parser.add_argument("--es-password")
+    parser.add_argument("--es-index-prefix")
+    parser.add_argument("--es-analyzer", choices=["auto", "ik", "cjk"])
+    parser.add_argument("--es-timeout", type=float)
     parser.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     args = parser.parse_args(argv)
 
@@ -1531,12 +1621,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         datefmt="%H:%M:%S",
     )
 
-    if args.config:
-        base_config = Config.load(config_path=args.config)
-    else:
-        base_config = Config()
-        base_config.apply_env()
-        base_config.normalize()
+    base_config = Config.load(
+        config_path=args.config,
+        overrides={
+            "es_url": args.es_url,
+            "es_api_key": args.es_api_key,
+            "es_user": args.es_user,
+            "es_password": args.es_password,
+            "es_index_prefix": args.es_index_prefix,
+            "es_analyzer": args.es_analyzer,
+            "es_timeout": args.es_timeout,
+        },
+    )
     base_config.offline = not args.online
 
     sample = _sample_path()
@@ -1548,6 +1644,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         artifacts_roots=args.artifacts_root,
         index_db=args.index_db,
         retrieval_backend=args.backend,
+        retrieval_backend_explicit=args.backend is not None,
     )
     url = "http://%s:%d/" % (args.host, args.port)
     mode = "在线模型可用" if (base_config.llm_ready or base_config.vlm_ready) else "离线规则路径"

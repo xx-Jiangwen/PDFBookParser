@@ -375,7 +375,18 @@ class ArtifactRedactionTests(unittest.TestCase):
                 json.dump(_v2_fixture(), stream)
             artifact_dir = os.path.join(directory, "artifacts")
             key = "do-not-leak-this-key"
-            config = Config(input_path=input_path, output_path=None, artifacts_dir=artifact_dir, offline=True, llm_api_key=key)
+            es_key = "do-not-leak-es-key"
+            es_password = "do-not-leak-es-password"
+            config = Config(
+                input_path=input_path,
+                output_path=None,
+                artifacts_dir=artifact_dir,
+                offline=True,
+                llm_api_key=key,
+                es_api_key=es_key,
+                es_user="local-user",
+                es_password=es_password,
+            )
             parse_pdf_book(config)
             expected = {
                 "00_run.json", "01_page_classification.json", "01_page_classification.md",
@@ -388,7 +399,11 @@ class ArtifactRedactionTests(unittest.TestCase):
                 path = os.path.join(artifact_dir, name)
                 if os.path.isfile(path):
                     with open(path, "rb") as stream:
-                        self.assertNotIn(key.encode(), stream.read(), name)
+                        content = stream.read()
+                        self.assertNotIn(key.encode(), content, name)
+                        self.assertNotIn(es_key.encode(), content, name)
+                        self.assertNotIn(es_password.encode(), content, name)
+                        self.assertNotIn(b"local-user", content, name)
 
 
 if __name__ == "__main__":
