@@ -295,6 +295,7 @@ class PromptCache:
             }
         with self._lock:
             self.cache_misses += 1
+        records_before = len(self.gateway.call_records)
         parsed = self.gateway._chat_json(
             messages,
             model,
@@ -302,8 +303,11 @@ class PromptCache:
         )
         usage: Dict[str, int] = {}
         response_text = None
-        for record in reversed(self.gateway.call_records):
-            if record.get("purpose") == purpose:
+        for record in reversed(self.gateway.call_records[records_before:]):
+            if (
+                record.get("purpose") == purpose
+                and record.get("prompt") == messages
+            ):
                 usage = record.get("usage") or {}
                 response_text = record.get("response")
                 break

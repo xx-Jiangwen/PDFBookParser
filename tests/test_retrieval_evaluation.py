@@ -126,6 +126,7 @@ class FakeGenerationGateway:
             {
                 "purpose": purpose,
                 "channel": "llm",
+                "prompt": messages,
                 "response": "{}",
                 "usage": {"total_tokens": 10},
                 "cache_hit": False,
@@ -225,6 +226,14 @@ class DatasetGenerationTest(unittest.TestCase):
             self.assertEqual(dataset["stats"]["dropped_by"]["too_generic"], 1)
             self.assertTrue(Path(output).exists())
             self.assertTrue(Path(output).with_suffix(".llm_calls.jsonl").exists())
+            cached_records = [
+                json.loads(path.read_text(encoding="utf-8"))
+                for path in Path(cache).glob("*.json")
+            ]
+            self.assertEqual(
+                [item["usage"]["total_tokens"] for item in cached_records],
+                [10, 10],
+            )
             first_calls = gateway.calls["llm"]
             gateway.calls["llm"] = 0
             second = generate_dataset(
