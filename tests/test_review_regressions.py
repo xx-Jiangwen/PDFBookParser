@@ -357,6 +357,13 @@ class RetryAndBreakerTests(unittest.TestCase):
         self.assertEqual(config.llm_stream, "auto")
         self.assertEqual(config.vlm_stream, "false")
 
+    def test_cli_can_enable_vlm_for_one_run(self):
+        from pdfbookparser.cli import _overrides, build_parser
+
+        args = build_parser().parse_args(["--input", "book.json", "--vlm"])
+        overrides = _overrides(args)
+        self.assertTrue(overrides["enable_vlm"])
+
 
 class ArtifactRedactionTests(unittest.TestCase):
     def test_pipeline_writes_artifacts_without_api_key(self):

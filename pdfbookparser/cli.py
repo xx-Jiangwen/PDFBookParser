@@ -61,6 +61,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--embedding-model", help="Embedding 模型名")
     parser.add_argument("--embedding-batch-size", type=int, help="单次 Embedding 最大文本数")
+    parser.add_argument(
+        "--llm",
+        dest="enable_llm",
+        action="store_true",
+        default=None,
+        help="显式启用 LLM",
+    )
+    parser.add_argument(
+        "--vlm",
+        "--enable-vlm",
+        dest="enable_vlm",
+        action="store_true",
+        default=None,
+        help="显式启用 VLM",
+    )
     parser.add_argument("--no-llm", dest="enable_llm", action="store_false", default=None)
     parser.add_argument("--no-vlm", dest="enable_vlm", action="store_false", default=None)
     parser.add_argument(
