@@ -487,6 +487,10 @@ def generate_dataset(
         resumed_retained.append(item)
         resumed_chunks.add(chunk_id)
     previous_stats = previous.get("stats") or {}
+    previous_complete = bool(previous_stats) and not previous_stats.get(
+        "incomplete",
+        False,
+    )
     fingerprint = index_fingerprint(chunks)
     cache = PromptCache(cache_dir, gateway)
 
@@ -573,42 +577,60 @@ def generate_dataset(
     }
     results.sort(key=lambda item: chunk_order[item["chunk"]["chunk_id"]])
     new_retained: List[Dict[str, Any]] = []
-    dropped = {
-        "not_answerable": 0,
-        "not_self_contained": 0,
-        "too_generic": 0,
-        "rule": 0,
-        "duplicate": 0,
-    }
-    generated = len(resumed_retained)
+    dropped_names = (
+        "not_answerable",
+        "not_self_contained",
+        "too_generic",
+        "rule",
+        "duplicate",
+    )
+    dropped = (
+        {
+            name: int((previous_stats.get("dropped_by") or {}).get(name) or 0)
+            for name in dropped_names
+        }
+        if previous_complete
+        else {name: 0 for name in dropped_names}
+    )
+    generated = (
+        int(previous_stats.get("generated") or len(resumed_retained))
+        if previous_complete
+        else len(resumed_retained)
+    )
     failed_responses = 0
     for result in results:
         chunk = result["chunk"]
-        if result.get("failed"):
+        if not previous_complete and result.get("failed"):
             failed_responses += 1
-        generated += result.get("generated_count", len(result["questions"]))
+        if not previous_complete:
+            generated += result.get("generated_count", len(result["questions"]))
         for row in result["questions"]:
             question = row["question"]
             rule = row["rule"]
             validation = row["validation"]
             if rule == "duplicate":
-                dropped["duplicate"] += 1
+                if not previous_complete:
+                    dropped["duplicate"] += 1
                 continue
             if rule:
-                dropped["rule"] += 1
+                if not previous_complete:
+                    dropped["rule"] += 1
                 continue
             if not validation.get("answerable", False):
-                dropped["not_answerable"] += 1
+                if not previous_complete:
+                    dropped["not_answerable"] += 1
                 continue
             if not validation.get("self_contained", False):
-                dropped["not_self_contained"] += 1
+                if not previous_complete:
+                    dropped["not_self_contained"] += 1
                 continue
             try:
                 specific = int(validation.get("specific"))
             except (TypeError, ValueError):
                 specific = 0
             if specific < 2:
-                dropped["too_generic"] += 1
+                if not previous_complete:
+                    dropped["too_generic"] += 1
                 continue
             new_retained.append(
                 {
