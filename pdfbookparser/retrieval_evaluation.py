@@ -283,16 +283,17 @@ class PromptCache:
         path = self.directory / (key + ".json")
         if path.exists():
             cached = json.loads(path.read_text(encoding="utf-8"))
-            with self._lock:
-                self.cache_hits += 1
-            return cached.get("parsed"), {
-                "cache_hit": True,
-                "purpose": purpose,
-                "model": model,
-                "prompt": messages,
-                "response": cached.get("parsed"),
-                "usage": cached.get("usage") or {},
-            }
+            if cached.get("parsed") is not None:
+                with self._lock:
+                    self.cache_hits += 1
+                return cached.get("parsed"), {
+                    "cache_hit": True,
+                    "purpose": purpose,
+                    "model": model,
+                    "prompt": messages,
+                    "response": cached.get("parsed"),
+                    "usage": cached.get("usage") or {},
+                }
         with self._lock:
             self.cache_misses += 1
         records_before = len(self.gateway.call_records)

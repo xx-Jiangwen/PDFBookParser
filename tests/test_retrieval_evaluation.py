@@ -12,6 +12,7 @@ from pdfbookparser.llm import extract_json
 from pdfbookparser.retrieval.indexer import index_document
 from pdfbookparser.retrieval.store import connect_database
 from pdfbookparser.retrieval_evaluation import (
+    PromptCache,
     _rule_status,
     _validation_map,
     _dataset_questions,
@@ -305,6 +306,24 @@ class DatasetGenerationTest(unittest.TestCase):
             self.assertEqual(first["stats"]["kept"], 0)
             self.assertEqual(second["stats"]["cache_hits"], 0)
             self.assertEqual(gateway.calls["llm"], 2)
+
+    def test_null_cache_entry_is_retried_and_replaced(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            gateway = FakeGenerationGateway()
+            cache = PromptCache(temporary, gateway)
+            messages = [{"role": "user", "content": "合成提示词"}]
+            path = cache.directory / (cache.key("fake-model", messages) + ".json")
+            path.write_text('{"parsed": null}\n', encoding="utf-8")
+            parsed, record = cache.get_or_create(
+                model="fake-model",
+                messages=messages,
+                purpose="检索评测问题生成",
+            )
+            self.assertIsInstance(parsed, dict)
+            self.assertFalse(record["cache_hit"])
+            self.assertIsNotNone(
+                json.loads(path.read_text(encoding="utf-8"))["parsed"]
+            )
 
     def test_review_is_stratified_and_reports_acceptance(self):
         dataset = {
