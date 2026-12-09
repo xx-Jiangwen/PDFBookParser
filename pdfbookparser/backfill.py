@@ -758,6 +758,7 @@ def sections_to_items(sections: Sequence[ContentSection]) -> List[TocItem]:
             page_no=section.page_start,
             page_idx=section.page_start,
             source="content",
+            page_source="text",
         )
         for section in sections
     ]

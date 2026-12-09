@@ -131,6 +131,7 @@ class TocItem:
     page_no: Optional[int] = None
     page_idx: Optional[int] = None
     source: str = "fallback"
+    page_source: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -139,6 +140,7 @@ class TocItem:
             "page_no": self.page_no,
             "page_idx": self.page_idx,
             "source": self.source,
+            "page_source": self.page_source,
         }
 
 

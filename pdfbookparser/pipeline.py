@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import statistics
 import time
 import logging
 from typing import Any, Dict, List, Optional, Sequence
@@ -130,10 +131,67 @@ def _build_match_table(
             else ""
         )
         row = match.to_dict(toc_title=toc_title, content_title=content_title)
+        if match.toc_index < len(items):
+            row["toc_page_no"] = items[match.toc_index].page_no
+            row["toc_page_source"] = items[match.toc_index].page_source
         if 0 <= match.content_index < len(sections):
             row["content_page_idx"] = sections[match.content_index].title_page_idx
         table.append(row)
     return table
+
+
+def _page_offset_diagnostics(
+    items: Sequence[TocItem],
+    matches: Sequence[HeadingMatch],
+    sections: Sequence[ContentSection],
+) -> Dict[str, Any]:
+    match_by_toc = {
+        match.toc_index: match
+        for match in matches
+        if match.content_index >= 0
+    }
+    rows: List[Dict[str, Any]] = []
+    for toc_index, item in enumerate(items):
+        match = match_by_toc.get(toc_index)
+        if match is None or match.content_index >= len(sections):
+            continue
+        if item.page_no is None:
+            continue
+        section = sections[match.content_index]
+        pdf_page = section.title_page_idx + 1
+        rows.append(
+            {
+                "toc_index": toc_index,
+                "title": item.title,
+                "page_no": item.page_no,
+                "pdf_page": pdf_page,
+                "offset": pdf_page - item.page_no,
+                "page_source": item.page_source,
+            }
+        )
+
+    distribution: Dict[str, int] = {}
+    for row in rows:
+        key = str(row["offset"])
+        distribution[key] = distribution.get(key, 0) + 1
+    median = float(statistics.median(row["offset"] for row in rows)) if rows else None
+    outliers = [
+        row
+        for row in rows
+        if median is not None and abs(row["offset"] - median) > 2
+    ]
+    with_page_no = sum(1 for item in items if item.page_no is not None)
+    return {
+        "total_items": len(items),
+        "with_page_no": with_page_no,
+        "coverage": round(with_page_no / float(len(items)), 4) if items else 0.0,
+        "matched_with_page_no": len(rows),
+        "offsets": rows,
+        "distribution": distribution,
+        "median": median,
+        "outliers": outliers,
+        "outlier_count": len(outliers),
+    }
 
 
 def _serialize_blocks(blocks: Sequence[Block], include_bbox: bool = False) -> List[Dict[str, Any]]:
@@ -245,6 +303,16 @@ class PDFBookParser:
             match_stats["unmatched_content_count"] = len(
                 attach_meta.get("unmatched_sections", [])
             )
+            page_offset = _page_offset_diagnostics(items, matches, sections)
+            match_stats["page_offset"] = page_offset
+            offset_by_toc = {
+                row["toc_index"]: row
+                for row in page_offset.get("offsets", [])
+            }
+            for row in match_table:
+                diagnostic = offset_by_toc.get(row.get("toc_index"))
+                if diagnostic is not None:
+                    row["page_offset"] = diagnostic["offset"]
             gap_summary = {key: value for key, value in gap_meta.items() if key != "items"}
             toc_meta["gap_fill"] = gap_summary
 

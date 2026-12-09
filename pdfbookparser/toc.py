@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 import logging
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .config import Config
@@ -150,6 +150,7 @@ def parse_toc_text(text: str) -> List[TocItem]:
                 page_no=page_no,
                 page_idx=page_idx,
                 source="fallback",
+                page_source="text" if page_no is not None else None,
             )
         )
     return items
@@ -215,9 +216,21 @@ def _normalize_items(raw: Any, source: str) -> List[TocItem]:
                 page_no=page_no,
                 page_idx=page_idx,
                 source=source,
+                page_source=(
+                    "image"
+                    if page_no is not None and source == "vlm"
+                    else ("text" if page_no is not None else None)
+                ),
             )
         )
     return items
+
+
+def _items_by_title(items: Sequence[TocItem]) -> Dict[str, Any]:
+    grouped = defaultdict(deque)
+    for item in items:
+        grouped[normalize_title(item.title)].append(item)
+    return grouped
 
 
 def _merge_fallback(text_items: List[TocItem], image_items: List[TocItem]) -> List[TocItem]:
@@ -227,18 +240,22 @@ def _merge_fallback(text_items: List[TocItem], image_items: List[TocItem]) -> Li
     if not image_items:
         return text_items
 
-    image_by_title = {normalize_title(item.title): item for item in image_items}
+    image_by_title = _items_by_title(image_items)
     merged: List[TocItem] = []
     used_images = set()
     for item in text_items:
         key = normalize_title(item.title)
-        counterpart = image_by_title.get(key)
+        candidates = image_by_title.get(key)
+        counterpart = candidates.popleft() if candidates else None
         page_no = item.page_no
         page_idx = item.page_idx
+        page_source = item.page_source
         if counterpart is not None:
-            used_images.add(key)
+            used_images.add(id(counterpart))
             page_no = page_no if page_no is not None else counterpart.page_no
             page_idx = page_idx if page_idx is not None else counterpart.page_idx
+            if page_source is None and counterpart.page_no is not None:
+                page_source = "image"
         merged.append(
             TocItem(
                 title=item.title,
@@ -246,13 +263,14 @@ def _merge_fallback(text_items: List[TocItem], image_items: List[TocItem]) -> Li
                 page_no=page_no,
                 page_idx=page_idx,
                 source="merged",
+                page_source=page_source,
             )
         )
 
     # 文本结果明显少于图像结果时，追加图像中未出现的条目
     if len(image_items) > len(text_items) * 1.5:
         for item in image_items:
-            if normalize_title(item.title) not in used_images:
+            if id(item) not in used_images:
                 merged.append(
                     TocItem(
                         title=item.title,
@@ -260,21 +278,77 @@ def _merge_fallback(text_items: List[TocItem], image_items: List[TocItem]) -> Li
                         page_no=item.page_no,
                         page_idx=item.page_idx,
                         source="vlm",
+                        page_source=item.page_source,
                     )
                 )
     return merged
 
 
+def _fill_pages_from_image(items: List[TocItem], image_items: List[TocItem]) -> None:
+    if not image_items:
+        return
+    image_by_title = _items_by_title(image_items)
+    for item in items:
+        if item.page_no is not None:
+            continue
+        candidates = image_by_title.get(normalize_title(item.title))
+        counterpart = candidates.popleft() if candidates else None
+        if counterpart is not None and counterpart.page_no is not None:
+            item.page_no = counterpart.page_no
+            item.page_idx = counterpart.page_idx
+            item.page_source = "image"
+
+
 def _fill_pages(items: List[TocItem], fallback: List[TocItem]) -> None:
     if not fallback:
         return
-    fallback_by_title = {normalize_title(item.title): item for item in fallback}
+    fallback_by_title = _items_by_title(fallback)
     for item in items:
         if item.page_no is None:
-            counterpart = fallback_by_title.get(normalize_title(item.title))
+            candidates = fallback_by_title.get(normalize_title(item.title))
+            counterpart = candidates.popleft() if candidates else None
             if counterpart is not None:
                 item.page_no = counterpart.page_no
                 item.page_idx = counterpart.page_idx
+                if counterpart.page_no is not None:
+                    item.page_source = "text"
+
+
+def _label_merged_page_sources(
+    items: List[TocItem],
+    text_items: Sequence[TocItem],
+    image_items: Sequence[TocItem],
+) -> None:
+    text_by_title = _items_by_title(text_items)
+    image_by_title = _items_by_title(image_items)
+    for item in items:
+        key = normalize_title(item.title)
+        text_candidates = text_by_title.get(key)
+        image_candidates = image_by_title.get(key)
+        text_item = text_candidates.popleft() if text_candidates else None
+        image_item = image_candidates.popleft() if image_candidates else None
+        if item.page_no is None or item.page_source is not None:
+            continue
+        if image_item is not None and image_item.page_no == item.page_no:
+            item.page_source = "image"
+        elif text_item is not None and text_item.page_no is not None:
+            item.page_source = "text"
+        elif image_item is not None and image_item.page_no is not None:
+            item.page_source = "image"
+        else:
+            item.page_source = "text"
+
+
+def _page_source_stats(items: Sequence[TocItem]) -> Dict[str, int]:
+    stats = {"text": 0, "image": 0, "missing": 0}
+    for item in items:
+        if item.page_no is None:
+            stats["missing"] += 1
+        elif item.page_source == "image":
+            stats["image"] += 1
+        else:
+            stats["text"] += 1
+    return stats
 
 
 def _deduplicate_chunk_boundary(
@@ -315,6 +389,7 @@ def items_to_tree(items: Sequence[TocItem], root_title: str = "__root__") -> Toc
             metadata={
                 "toc_page_no": item.page_no,
                 "toc_page_idx": item.page_idx,
+                "toc_page_source": item.page_source,
                 "source": item.source,
             },
         )
@@ -405,6 +480,9 @@ class TocBuilder:
             else:
                 combined = fallback
                 fusion_source = "fallback"
+            if fusion_source == "llm+vlm+merge":
+                _label_merged_page_sources(combined, text_items, image_items)
+            _fill_pages_from_image(combined, image_items)
             _fill_pages(combined, fallback)
             filtered = combined
             if chunk_number:
@@ -424,6 +502,7 @@ class TocBuilder:
                 "merged_items": [i.to_dict() for i in filtered],
                 "fallback_items": [i.to_dict() for i in fallback],
                 "fusion_source": fusion_source,
+                "page_sources": _page_source_stats(filtered),
             })
             previous_chunk_items = combined
             all_items.extend(filtered)
