@@ -218,6 +218,27 @@ GitHub Pages 是纯静态环境，因此部署后的页面会自动使用内置�
 python3 -m unittest discover -s tests -v
 ```
 
+## 评测
+
+评测只读取已有解析结果和 artifacts，不重新解析，也不调用模型：
+
+```bash
+# 从结果生成未审核金标草稿与 review.md
+python3 -m pdfbookparser eval draft \
+  --result output/book/online-vlm.json \
+  --book-id book-id \
+  --out output/eval/gold/book-id.json
+
+# 对比多次已有运行
+python3 -m pdfbookparser eval run \
+  --gold output/eval/gold/book-id.json \
+  --runs output/book/offline-v2.json output/book/online-vlm.json \
+  --allow-draft \
+  --out output/eval/reports/book-id
+```
+
+报告输出 `report.json` 与带总表的 `report.md`。真实书籍金标和报告放在被忽略的 `output/eval/`，不得提交；仓库测试只使用自编合成数据。格式、审核流程和指标定义见 [评测说明](docs/评测说明.md)。
+
 ## 调试查看器
 
 启动本地服务后，在首页右上方打开“调试查看器”。服务默认扫描仓库 `output/` 和本地结果缓存；其他 artifacts 根目录可重复传入：
@@ -239,6 +260,7 @@ pdfbookparser/
   toc.py             # 目录抽取、融合、目录树
   matcher.py         # 标题强/弱匹配
   backfill.py        # 内容回填与结构化输出
+  evaluation.py      # 离线金标草稿、指标计算与报告
   pipeline.py        # 端到端编排
   cli.py             # 命令行入口
   server.py          # 展示页与本地解析服务（/api/health、/api/sample、/api/parse、/vendor/*）
