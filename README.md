@@ -241,7 +241,7 @@ python3 -m pdfbookparser eval run \
 
 ## 检索与 MCP
 
-对已解析 JSON 建立带目录层级、页码、词法与向量信号的本地索引：
+默认使用 Elasticsearch 建立 `pdfbp_books`、`pdfbp_nodes`、`pdfbp_chunks` 三个共享索引；Elasticsearch 不可达时自动降级到 SQLite：
 
 ```bash
 python3 -m pdfbookparser index \
@@ -251,11 +251,12 @@ python3 -m pdfbookparser index \
   --db output/index/library.db
 
 python3 -m pdfbookparser search "加速度的方向" \
+  --config config.local.json \
   --db output/index/library.db \
   --mode hybrid_hier
 ```
 
-支持 `bm25`、`vector`、`hybrid`、`hybrid_hier`。无向量时自动降级并返回 warning；`vector` 模式会明确报错。结果包含正文、面包屑、父/前/后/子节点和页码。
+`--config` 用于加载 Embedding 配置。未提供时 hybrid 会提示缺少查询向量并降级为 BM25；`vector` 模式会明确报错。支持 `bm25`、`vector`、`hybrid`、`hybrid_hier`，结果包含正文、面包屑、父/前/后/子节点和页码。
 
 HTTP 提供 `/api/library`、`/api/search`、`/api/toc`、`/api/section`，浏览器页面为 `search.html`。
 
@@ -268,7 +269,32 @@ claude mcp add pdfbookparser -- \
   --config "/absolute/path/to/config.local.json"
 ```
 
-默认后端为 SQLite；`--backend es` 已注册，但 Elasticsearch 实现尚未完成。数据模型、客户端 RRF 和工具定义见 [检索设计](docs/检索设计.md)。
+Elasticsearch 配置：
+
+- `es_url` / `PDFBP_ES_URL`，默认 `http://127.0.0.1:9200`
+- `es_api_key` 或 `es_user` + `es_password`
+- `es_index_prefix` / `PDFBP_ES_INDEX_PREFIX`，默认 `pdfbp`
+- `es_analyzer` / `PDFBP_ES_ANALYZER`：`auto`、`ik`、`cjk`
+- `retrieval_backend` / `PDFBP_RETRIEVAL_BACKEND`：默认 `es`
+
+启动独立开发 ES：
+
+```bash
+docker compose -f docker-compose.yml up -d
+```
+
+Compose 使用 `pdfbookparser-elasticsearch` 服务与 `pdfbookparser-es-data` 卷。若 9200 已被其他项目占用，不要再启动该 compose；可直接复用已有 ES，但 PDFBookParser 只会读写 `pdfbp_*` 索引。未安装 `analysis-ik` 时自动使用内置 cjk 分析器。
+
+把已有 SQLite 索引迁移到 ES，不重新调用 Embedding：
+
+```bash
+python3 -m pdfbookparser migrate --from sqlite --to es \
+  --sqlite-db output/index/library.db \
+  --book-id book-id \
+  --config config.local.json
+```
+
+显式 `--backend es` 时连接失败直接报错；未指定后端时自动降级 SQLite 并返回 warning。数据模型、客户端 RRF、ES mapping 和工具定义见 [检索设计](docs/检索设计.md)。
 
 ## 调试查看器
 
