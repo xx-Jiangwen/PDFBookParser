@@ -260,6 +260,11 @@ python3 -m pdfbookparser search "加速度的方向" \
 
 `--config` 用于加载 Embedding 配置。未提供时 hybrid 会提示缺少查询向量并降级为 BM25；`vector` 模式会明确报错。支持 `bm25`、`vector`、`hybrid`、`hybrid_hier`，结果包含正文、面包屑、父/前/后/子节点和页码。
 
+ES BM25 使用 `ik_max_word` 主字段与字二元组子字段组合召回，不再设置
+会导致长自然语言查询空结果的字段级 `minimum_should_match`。固定
+开发/测试评测未发现层级信号有稳定正增益，因此 `hybrid_hier` 默认与
+`hybrid` 排序等价；层级路径和父/前/后/子节点仍随结果返回。
+
 HTTP 提供 `/api/library`、`/api/search`、`/api/toc`、`/api/section`，浏览器页面为 `search.html`。
 
 MCP stdio 服务：
@@ -294,10 +299,14 @@ Compose 使用 `pdfbookparser-elasticsearch` 服务与 `pdfbookparser-es-data` �
 python3 -m pdfbookparser migrate --from sqlite --to es \
   --sqlite-db output/index/library.db \
   --book-id book-id \
+  --replace \
   --config config.local.json
 ```
 
-显式 `--backend es` 时连接失败直接报错；未指定后端时自动降级 SQLite 并返回 warning。数据模型、客户端 RRF、ES mapping 和工具定义见 [检索设计](docs/检索设计.md)。
+`--replace` 会在迁移现有全部书籍时重建 schema 版本较旧的共享索引。
+显式 `--backend es` 时连接失败直接报错；未指定后端时自动降级
+SQLite 并返回 warning。数据模型、客户端 RRF、ES mapping 和工具定义见
+[检索设计](docs/检索设计.md)。
 
 ## 调试查看器
 
