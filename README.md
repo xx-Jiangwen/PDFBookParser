@@ -239,6 +239,8 @@ python3 -m pdfbookparser eval run \
 
 报告输出 `report.json` 与带总表的 `report.md`。真实书籍金标和报告放在被忽略的 `output/eval/`，不得提交；仓库测试只使用自编合成数据。格式、审核流程和指标定义见 [评测说明](docs/评测说明.md)。
 
+检索评测从索引正文合成关键词、自然语言和改写问题，对比 BM25、向量、hybrid 与 hybrid_hier，并给出 Recall、nDCG、配对 bootstrap、消融、后端对等性和失败明细。数据集、缓存与报告同样只放本地 `output/eval/retrieval/`。命令、审核和指标定义见 [检索评测说明](docs/检索评测说明.md)。
+
 ## 检索与 MCP
 
 默认使用 Elasticsearch 建立 `pdfbp_books`、`pdfbp_nodes`、`pdfbp_chunks` 三个共享索引；Elasticsearch 不可达时自动降级到 SQLite：
