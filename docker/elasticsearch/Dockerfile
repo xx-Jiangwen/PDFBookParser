@@ -1,4 +1,4 @@
-ARG ELASTIC_VERSION=8.19.3
+ARG ELASTIC_VERSION=8.19.23
 FROM docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION}
 
 # analysis-ik 版本必须与 Elasticsearch 保持一致。设置 IK_PLUGIN_URL 后可构建
