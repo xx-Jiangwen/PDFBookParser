@@ -47,11 +47,15 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from threading import Lock
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .config import Config
+from .llm import ModelGateway
 from .mineru import detect_format
 from .pipeline import parse_pdf_book
+from .retrieval.backend import create_backend
+from .retrieval.search import get_toc, list_books, read_section, search
+from .retrieval.store import DEFAULT_DB
 from .version import __version__
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -918,9 +922,24 @@ class _Handler(BaseHTTPRequestHandler):
                 self._serve_artifact_list()
             elif path.startswith("/api/artifacts/"):
                 self._serve_artifact_resource(path)
+            elif path == "/api/library":
+                self._serve_library()
+            elif path == "/api/search":
+                self._serve_search()
+            elif path == "/api/toc":
+                self._serve_toc()
+            elif path == "/api/section":
+                self._serve_section()
             elif path in ("/", "/index.html"):
                 self._serve_static("index.html")
-            elif path in ("/debug.html", "/debug.js", "/debug.css"):
+            elif path in (
+                "/debug.html",
+                "/debug.js",
+                "/debug.css",
+                "/search.html",
+                "/search.js",
+                "/search.css",
+            ):
                 self._serve_static(path.lstrip("/"))
             elif path.startswith("/static/"):
                 self._serve_static(path[len("/static/") :])
@@ -1092,6 +1111,181 @@ class _Handler(BaseHTTPRequestHandler):
             return
         content_type = "application/json; charset=utf-8" if resource.endswith(".json") else "text/plain; charset=utf-8"
         self._send_file(target, content_type)
+
+    def _index_database(self) -> Optional[str]:
+        path = getattr(
+            self.server,
+            "index_db",
+            os.path.join(_PROJECT_ROOT, DEFAULT_DB),
+        )
+        backend_name = getattr(self.server, "retrieval_backend", "sqlite")
+        if (
+            backend_name == "sqlite"
+            and (not path or not os.path.isfile(path))
+        ):
+            self._send_json(
+                HTTPStatus.NOT_FOUND,
+                {"ok": False, "error": "检索索引不存在：%s" % path},
+            )
+            return None
+        return path
+
+    def _query_params(self) -> Dict[str, str]:
+        parsed = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        return {
+            key: values[-1]
+            for key, values in parsed.items()
+            if values
+        }
+
+    def _serve_library(self) -> None:
+        db = self._index_database()
+        if db is None:
+            return
+        backend = create_backend(
+            getattr(self.server, "retrieval_backend", "sqlite"),
+            db,
+            create=False,
+        )
+        try:
+            books = list_books(db, backend=backend)
+        except Exception as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": str(exc)},
+            )
+            return
+        finally:
+            if hasattr(backend, "close"):
+                backend.close()
+        self._send_json(HTTPStatus.OK, {"ok": True, "books": books})
+
+    def _serve_search(self) -> None:
+        db = self._index_database()
+        if db is None:
+            return
+        params = self._query_params()
+        backend = create_backend(
+            getattr(self.server, "retrieval_backend", "sqlite"),
+            db,
+            create=False,
+        )
+        try:
+            query = (params.get("q") or "").strip()
+            if not query:
+                raise ValueError("参数 q 不能为空")
+            top_k = int(params.get("top_k") or 5)
+            if top_k < 1 or top_k > 50:
+                raise ValueError("top_k 必须在 1–50 之间")
+            mode = params.get("mode") or "hybrid_hier"
+            if mode not in {"bm25", "vector", "hybrid", "hybrid_hier"}:
+                raise ValueError("mode 参数非法")
+            expand = params.get("expand") or "chunk"
+            if expand not in {"chunk", "section"}:
+                raise ValueError("expand 参数非法")
+            book_id = params.get("book_id") or None
+            gateway = ModelGateway(self.base_config)
+            result = search(
+                db,
+                query,
+                top_k=top_k,
+                mode=mode,
+                book_ids=[book_id] if book_id else None,
+                scope_node_id=params.get("scope") or None,
+                expand=expand,
+                gateway=gateway,
+                backend=backend,
+            )
+        except (TypeError, ValueError) as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": str(exc)},
+            )
+            return
+        finally:
+            if hasattr(backend, "close"):
+                backend.close()
+        if result.get("error"):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, **result},
+            )
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, **result})
+
+    def _serve_toc(self) -> None:
+        db = self._index_database()
+        if db is None:
+            return
+        params = self._query_params()
+        backend = create_backend(
+            getattr(self.server, "retrieval_backend", "sqlite"),
+            db,
+            create=False,
+        )
+        try:
+            book_id = (params.get("book_id") or "").strip()
+            if not book_id:
+                raise ValueError("参数 book_id 不能为空")
+            depth_value = params.get("depth")
+            depth = int(depth_value) if depth_value not in (None, "") else None
+            if depth is not None and (depth < 0 or depth > 50):
+                raise ValueError("depth 必须在 0–50 之间")
+            result = get_toc(
+                db,
+                book_id,
+                node_id=params.get("node_id") or None,
+                max_depth=depth,
+                backend=backend,
+            )
+        except (TypeError, ValueError) as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": str(exc)},
+            )
+            return
+        finally:
+            if hasattr(backend, "close"):
+                backend.close()
+        self._send_json(HTTPStatus.OK, {"ok": True, **result})
+
+    def _serve_section(self) -> None:
+        db = self._index_database()
+        if db is None:
+            return
+        params = self._query_params()
+        backend = create_backend(
+            getattr(self.server, "retrieval_backend", "sqlite"),
+            db,
+            create=False,
+        )
+        try:
+            node_id = (params.get("node_id") or "").strip()
+            if not node_id:
+                raise ValueError("参数 node_id 不能为空")
+            max_chars = int(params.get("max_chars") or 12000)
+            if max_chars < 1 or max_chars > 200000:
+                raise ValueError("max_chars 必须在 1–200000 之间")
+            result = read_section(
+                db,
+                node_id,
+                include_descendants=(
+                    (params.get("descendants") or "").lower()
+                    in {"1", "true", "yes"}
+                ),
+                max_chars=max_chars,
+                backend=backend,
+            )
+        except (TypeError, ValueError) as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": str(exc)},
+            )
+            return
+        finally:
+            if hasattr(backend, "close"):
+                backend.close()
+        self._send_json(HTTPStatus.OK, {"ok": True, **result})
 
     def _send_file(self, path: str, content_type: str) -> None:
         with open(path, "rb") as stream:
@@ -1272,6 +1466,8 @@ class _BookServer(ThreadingHTTPServer):
         mineru_dir: Optional[str] = None,
         sample_path: Optional[str] = None,
         artifacts_roots: Optional[Sequence[str]] = None,
+        index_db: Optional[str] = None,
+        retrieval_backend: str = "sqlite",
     ):
         super().__init__(address, _Handler)
         _Handler.offline = base_config.offline
@@ -1280,6 +1476,10 @@ class _BookServer(ThreadingHTTPServer):
         _Handler.sample_path = sample_path
         self.artifacts_roots = [os.path.abspath(root) for root in (artifacts_roots or [])]
         self.artifacts_by_id: Dict[str, str] = {}
+        self.index_db = os.path.abspath(
+            index_db or os.path.join(_PROJECT_ROOT, DEFAULT_DB)
+        )
+        self.retrieval_backend = retrieval_backend
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1310,6 +1510,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=[],
         help="额外扫描的 artifacts 根目录（可重复指定）",
     )
+    parser.add_argument(
+        "--index-db",
+        default=os.path.join(_PROJECT_ROOT, DEFAULT_DB),
+        help="结构化检索 SQLite 索引路径",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=["sqlite", "es"],
+        default="sqlite",
+        help="结构化检索后端",
+    )
     parser.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     args = parser.parse_args(argv)
 
@@ -1335,6 +1546,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         mineru_dir=args.mineru_dir,
         sample_path=sample,
         artifacts_roots=args.artifacts_root,
+        index_db=args.index_db,
+        retrieval_backend=args.backend,
     )
     url = "http://%s:%d/" % (args.host, args.port)
     mode = "在线模型可用" if (base_config.llm_ready or base_config.vlm_ready) else "离线规则路径"

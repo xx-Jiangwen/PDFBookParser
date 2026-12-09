@@ -19,6 +19,10 @@ from typing import Any, Dict, Optional
 from .version import __version__
 from .config import Config
 from .pipeline import parse_pdf_book
+from .retrieval.indexer import index_document, index_file
+from .retrieval.backend import create_backend
+from .retrieval.search import get_toc, list_books, search
+from .retrieval.store import DEFAULT_DB
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -35,6 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--document-title", help="输出根节点标题")
     parser.add_argument("--images-dir", help="保存目录页渲染图片的目录")
     parser.add_argument("--artifacts-dir", help="中间结果目录")
+    parser.add_argument("--index-db", help="解析完成后自动写入的检索索引数据库")
     parser.add_argument("--no-artifacts", dest="artifacts_dir", action="store_const", const="", help="关闭中间结果落盘")
     parser.add_argument("--toc-scan-pages", type=int, help="目录页识别扫描页数，0 为自动")
     parser.add_argument("--llm-page-batch-size", type=int)
@@ -119,12 +124,223 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _overrides(args: argparse.Namespace) -> Dict[str, Any]:
     values = vars(args)
-    skip = {"config", "quiet", "debug"}
+    skip = {"config", "quiet", "debug", "index_db"}
     return {
         key: value
         for key, value in values.items()
         if key not in skip and value is not None
     }
+
+
+def build_retrieval_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pdfbookparser",
+        description="建立和查询结构感知书籍索引",
+    )
+    subparsers = parser.add_subparsers(dest="retrieval_command", required=True)
+
+    index_parser = subparsers.add_parser("index", help="索引一份解析结果")
+    index_parser.add_argument("--input", required=True)
+    index_parser.add_argument("--config")
+    index_parser.add_argument("--book-id")
+    index_parser.add_argument("--title")
+    index_parser.add_argument("--db", default=DEFAULT_DB)
+    index_parser.add_argument("--backend", choices=["sqlite", "es"], default="sqlite")
+    index_parser.add_argument("--replace", action="store_true")
+    index_parser.add_argument("--no-embed", action="store_true")
+    index_parser.add_argument("--embed-batch", type=int)
+    index_parser.add_argument("--chunk-chars", type=int, default=500)
+
+    search_parser = subparsers.add_parser("search", help="检索正文")
+    search_parser.add_argument("query")
+    search_parser.add_argument("--config")
+    search_parser.add_argument("--db", default=DEFAULT_DB)
+    search_parser.add_argument("--backend", choices=["sqlite", "es"], default="sqlite")
+    search_parser.add_argument("--top-k", type=int, default=5)
+    search_parser.add_argument(
+        "--mode",
+        choices=["bm25", "vector", "hybrid", "hybrid_hier"],
+        default="hybrid_hier",
+    )
+    search_parser.add_argument("--book-id", action="append")
+    search_parser.add_argument("--scope")
+    search_parser.add_argument("--min-level", type=int)
+    search_parser.add_argument("--max-level", type=int)
+    search_parser.add_argument("--context-chunks", type=int, default=1)
+    search_parser.add_argument(
+        "--expand",
+        choices=["chunk", "section"],
+        default="chunk",
+    )
+    search_parser.add_argument("--max-chars", type=int, default=6000)
+    search_parser.add_argument("--max-per-node", type=int, default=2)
+    search_parser.add_argument("--json", action="store_true")
+
+    library_parser = subparsers.add_parser("library", help="列出已索引书籍")
+    library_parser.add_argument("--db", default=DEFAULT_DB)
+    library_parser.add_argument("--backend", choices=["sqlite", "es"], default="sqlite")
+    library_parser.add_argument("--json", action="store_true")
+
+    toc_parser = subparsers.add_parser("toc", help="查看书籍目录")
+    toc_parser.add_argument("--db", default=DEFAULT_DB)
+    toc_parser.add_argument("--backend", choices=["sqlite", "es"], default="sqlite")
+    toc_parser.add_argument("--book-id", required=True)
+    toc_parser.add_argument("--node-id")
+    toc_parser.add_argument("--depth", type=int)
+
+    mcp_parser = subparsers.add_parser("mcp", help="启动检索 MCP stdio 服务")
+    mcp_parser.add_argument("--db", default=DEFAULT_DB)
+    mcp_parser.add_argument("--backend", choices=["sqlite", "es"], default="sqlite")
+    mcp_parser.add_argument("--config")
+    return parser
+
+
+def _load_runtime_config(config_path: Optional[str]) -> Config:
+    if config_path:
+        return Config.load(config_path=config_path)
+    config = Config()
+    config.apply_env()
+    config.normalize()
+    return config
+
+
+def _print_search_human(result: Dict[str, Any]) -> None:
+    print("检索：%s · %s · %sms" % (
+        result.get("query"),
+        result.get("mode"),
+        result.get("took_ms"),
+    ))
+    if result.get("error"):
+        print("错误：%s" % result["error"])
+        return
+    for warning in result.get("warnings", []):
+        print("提示：%s" % warning)
+    for hit in result.get("hits", []):
+        location = hit["location"]
+        page = hit["chunk"].get("page_start")
+        print(
+            "\n%d. %s%s" % (
+                hit["rank"],
+                location.get("breadcrumb"),
+                " · PDF 页 %s" % page if page is not None else "",
+            )
+        )
+        print(hit["chunk"].get("text", ""))
+        before = hit.get("context", {}).get("before", [])
+        after = hit.get("context", {}).get("after", [])
+        if before:
+            print("前文：%s" % before[-1][:120])
+        if after:
+            print("后文：%s" % after[0][:120])
+    if result.get("truncated"):
+        print("\n结果已按 max_chars 截断。")
+
+
+def _run_retrieval_command(arguments: list) -> int:
+    parser = build_retrieval_parser()
+    args = parser.parse_args(arguments)
+    command = args.retrieval_command
+    try:
+        if command == "index":
+            config = _load_runtime_config(args.config)
+            backend = create_backend(args.backend, args.db, create=True)
+            try:
+                summary = index_file(
+                    args.input,
+                    db_path=args.db,
+                    book_id=args.book_id,
+                    title=args.title,
+                    replace=args.replace,
+                    no_embed=args.no_embed,
+                    embed_batch_size=args.embed_batch,
+                    config=config,
+                    backend=backend,
+                )
+            finally:
+                if hasattr(backend, "close"):
+                    backend.close()
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
+        if command == "search":
+            config = _load_runtime_config(args.config)
+            from .llm import ModelGateway
+
+            gateway = ModelGateway(config)
+            backend = create_backend(args.backend, args.db, create=False)
+            try:
+                result = search(
+                    args.db,
+                    args.query,
+                    top_k=max(1, min(50, args.top_k)),
+                    mode=args.mode,
+                    book_ids=args.book_id,
+                    scope_node_id=args.scope,
+                    min_level=args.min_level,
+                    max_level=args.max_level,
+                    context_chunks=max(0, args.context_chunks),
+                    expand=args.expand,
+                    max_chars=max(1, args.max_chars),
+                    gateway=gateway,
+                    max_per_node=max(1, args.max_per_node),
+                    backend=backend,
+                )
+            finally:
+                if hasattr(backend, "close"):
+                    backend.close()
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                _print_search_human(result)
+            return 0 if not result.get("error") else 1
+        if command == "library":
+            backend = create_backend(args.backend, args.db, create=False)
+            try:
+                books = list_books(args.db, backend=backend)
+            finally:
+                if hasattr(backend, "close"):
+                    backend.close()
+            if args.json:
+                print(json.dumps({"books": books}, ensure_ascii=False, indent=2))
+            elif not books:
+                print("索引中没有书籍。")
+            else:
+                for book in books:
+                    print(
+                        "%s\t%s\t节点 %s\t块 %s\t向量 %s" % (
+                            book["book_id"],
+                            book["title"],
+                            book["node_count"],
+                            book["chunk_count"],
+                            book["vector_count"],
+                        )
+                    )
+            return 0
+        if command == "toc":
+            backend = create_backend(args.backend, args.db, create=False)
+            try:
+                result = get_toc(
+                    args.db,
+                    args.book_id,
+                    node_id=args.node_id,
+                    max_depth=args.depth,
+                    backend=backend,
+                )
+            finally:
+                if hasattr(backend, "close"):
+                    backend.close()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if command == "mcp":
+            from .retrieval.mcp_server import mcp_main
+
+            mcp_args = ["--db", args.db, "--backend", args.backend]
+            if args.config:
+                mcp_args.extend(["--config", args.config])
+            return mcp_main(mcp_args)
+    except Exception as exc:
+        print("检索命令失败: %s" % exc, file=sys.stderr)
+        return 1
+    return 1
 
 
 def main(argv: Optional[list] = None) -> int:
@@ -133,6 +349,14 @@ def main(argv: Optional[list] = None) -> int:
         from .evaluation import eval_main
 
         return eval_main(arguments[1:])
+    if arguments[:1] and arguments[0] in {
+        "index",
+        "search",
+        "library",
+        "toc",
+        "mcp",
+    }:
+        return _run_retrieval_command(arguments)
 
     parser = build_parser()
     args = parser.parse_args(arguments)
@@ -173,6 +397,19 @@ def main(argv: Optional[list] = None) -> int:
             "output": config.output_path,
         }
         print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if args.index_db:
+        try:
+            index_summary = index_document(
+                document,
+                source_json=config.output_path or config.input_path,
+                db_path=args.index_db,
+                book_id=config.document_title,
+                config=config,
+            )
+            document.setdefault("metadata", {})["index"] = index_summary
+        except Exception as exc:
+            print("自动索引失败: %s" % exc, file=sys.stderr)
+            return 1
     return 0
 
 
