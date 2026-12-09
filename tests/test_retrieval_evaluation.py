@@ -99,6 +99,15 @@ class RetrievalEvaluationSampleTest(unittest.TestCase):
             _rule_status({"type": "keyword", "text": "牛顿定律"}, chunk, seen),
             "duplicate",
         )
+        numbered = {"path": ["第一章 力学", "1. 牛顿定律"], "text": chunk["text"]}
+        self.assertEqual(
+            _rule_status(
+                {"type": "natural", "text": "牛顿定律说明了什么"},
+                numbered,
+                set(),
+            ),
+            "rule",
+        )
 
 
 class FakeGenerationGateway:

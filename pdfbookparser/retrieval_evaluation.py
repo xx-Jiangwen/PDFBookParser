@@ -12,6 +12,7 @@ import random
 import re
 import statistics
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -32,6 +33,13 @@ MODES = ["bm25", "vector", "hybrid", "hybrid_hier"]
 _CONTEXT_RE = re.compile(
     r"本节|本页|本文|这一段|上文|下文|如图|图\s*\d+(?:[.-]\d+)*",
     re.IGNORECASE,
+)
+_TITLE_NUMBER_RE = re.compile(
+    r"^\s*(?:"
+    r"第[一二三四五六七八九十百零〇两\d]+[章节篇卷部分]"
+    r"|\d+(?:[.．]\d+)*[.．、]?"
+    r"|[一二三四五六七八九十]+[、.．]"
+    r")\s*"
 )
 
 
@@ -187,6 +195,21 @@ def _normalized_question(text: str) -> str:
     return re.sub(r"[\s\W_]+", "", text or "").lower()
 
 
+def _title_leaks_into_question(title: str, normalized_question: str) -> bool:
+    title_body = _TITLE_NUMBER_RE.sub("", title or "").strip()
+    candidates = {
+        _normalized_question(title),
+        _normalized_question(title_body),
+        normalize_title(title),
+        normalize_title(title_body),
+    }
+    return any(
+        len(candidate) >= 2 and candidate in normalized_question
+        for candidate in candidates
+        if candidate
+    )
+
+
 def _contains_four_char_copy(question: str, source: str) -> bool:
     normalized_question = _normalized_question(question)
     normalized_source = _normalized_question(source)
@@ -221,8 +244,7 @@ def _rule_status(
         return "duplicate"
     seen.add(normalized)
     for title in chunk.get("path", []):
-        normalized_title = _normalized_question(title)
-        if len(normalized_title) >= 2 and normalized_title in normalized:
+        if _title_leaks_into_question(str(title), normalized):
             return "rule"
     if qtype == "paraphrase" and _contains_four_char_copy(
         text,
@@ -241,6 +263,7 @@ class PromptCache:
         self.gateway = gateway
         self.cache_hits = 0
         self.cache_misses = 0
+        self._lock = threading.Lock()
 
     def key(self, model: str, messages: Sequence[Mapping[str, Any]]) -> str:
         payload = json.dumps(
@@ -261,7 +284,8 @@ class PromptCache:
         path = self.directory / (key + ".json")
         if path.exists():
             cached = json.loads(path.read_text(encoding="utf-8"))
-            self.cache_hits += 1
+            with self._lock:
+                self.cache_hits += 1
             return cached.get("parsed"), {
                 "cache_hit": True,
                 "purpose": purpose,
@@ -270,7 +294,8 @@ class PromptCache:
                 "response": cached.get("parsed"),
                 "usage": cached.get("usage") or {},
             }
-        self.cache_misses += 1
+        with self._lock:
+            self.cache_misses += 1
         parsed = self.gateway._chat_json(
             messages,
             model,
