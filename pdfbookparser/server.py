@@ -58,6 +58,21 @@ _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.dirname(_PACKAGE_DIR)
 _STATIC_DIR = os.path.join(_PACKAGE_DIR, "static")
 _DEFAULT_SAMPLE = os.path.join(_PROJECT_ROOT, "output", "史记人物列传选.json")
+_ARTIFACT_FILES = {
+    "00_run.json",
+    "01_page_classification.json",
+    "01_page_classification.md",
+    "02_toc_chunks.json",
+    "02_toc_chunks.md",
+    "03_toc_tree.json",
+    "03_toc_tree.md",
+    "04_matching.json",
+    "04_matching.md",
+    "05_backfill.json",
+    "05_backfill.md",
+    "llm_calls.jsonl",
+    "summary.md",
+}
 _MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 _MINERU_API = "https://mineru.net/api/v4"
 _JOB_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdfbp-parse")
@@ -899,8 +914,14 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = unquote(urlparse(self.path).path)
         try:
-            if path in ("/", "/index.html"):
+            if path == "/api/artifacts":
+                self._serve_artifact_list()
+            elif path.startswith("/api/artifacts/"):
+                self._serve_artifact_resource(path)
+            elif path in ("/", "/index.html"):
                 self._serve_static("index.html")
+            elif path in ("/debug.html", "/debug.js", "/debug.css"):
+                self._serve_static(path.lstrip("/"))
             elif path.startswith("/static/"):
                 self._serve_static(path[len("/static/") :])
             elif path == "/api/sample":
@@ -941,6 +962,146 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
         except Exception as exc:  # pragma: no cover - 本地服务兜底
             self._send_error(exc)
+
+    def _artifact_runs(self) -> List[Dict[str, Any]]:
+        roots = [_PROJECT_ROOT + os.sep + "output", os.path.join(_cache_root(), "results")]
+        roots.extend(getattr(self.server, "artifacts_roots", []))
+        seen = set()
+        runs = []
+        self.server.artifacts_by_id = {}
+        for root in roots:
+            root = os.path.abspath(root)
+            if not os.path.isdir(root):
+                continue
+            for current, directories, files in os.walk(root):
+                directories[:] = [name for name in directories if not name.startswith(".")]
+                if not current.endswith(".artifacts"):
+                    continue
+                if "summary.md" not in files and "00_run.json" not in files:
+                    continue
+                real_path = os.path.realpath(current)
+                if real_path in seen:
+                    continue
+                seen.add(real_path)
+                identifier = hashlib.sha256(real_path.encode("utf-8")).hexdigest()[:20]
+                self.server.artifacts_by_id[identifier] = real_path
+                try:
+                    relative = os.path.relpath(current, root)
+                except ValueError:
+                    relative = os.path.basename(current)
+                display_name = relative if relative != "." else os.path.basename(current)
+                modified = os.path.getmtime(current)
+                run = self._artifact_run_info(current, files)
+                runs.append({
+                    "id": identifier,
+                    "name": display_name,
+                    "modified": modified,
+                    "toc_pages": run.get("toc_pages"),
+                    "entry_count": run.get("entry_count"),
+                    "matched_count": run.get("matched_count"),
+                })
+        runs.sort(key=lambda item: item["modified"], reverse=True)
+        return runs
+
+    @staticmethod
+    def _artifact_run_info(directory: str, files: Sequence[str]) -> Dict[str, Any]:
+        info: Dict[str, Any] = {}
+        if "01_page_classification.json" in files:
+            try:
+                with open(os.path.join(directory, "01_page_classification.json"), "r", encoding="utf-8") as stream:
+                    classification = json.load(stream)
+                info["toc_pages"] = classification.get("scan", {}).get("toc_pdf_pages")
+            except (OSError, ValueError, TypeError):
+                pass
+        if "03_toc_tree.json" in files:
+            try:
+                with open(os.path.join(directory, "03_toc_tree.json"), "r", encoding="utf-8") as stream:
+                    tree = json.load(stream)
+                info["entry_count"] = len(tree.get("items", []))
+            except (OSError, ValueError, TypeError):
+                pass
+        if "04_matching.json" in files:
+            try:
+                with open(os.path.join(directory, "04_matching.json"), "r", encoding="utf-8") as stream:
+                    matching = json.load(stream)
+                info["matched_count"] = matching.get("stats", {}).get("matched_count")
+                info.setdefault("entry_count", matching.get("stats", {}).get("catalog_count"))
+            except (OSError, ValueError, TypeError):
+                pass
+        if "summary.md" in files:
+            try:
+                with open(os.path.join(directory, "summary.md"), "r", encoding="utf-8") as stream:
+                    summary = stream.read()
+                if "toc_pages" not in info:
+                    match = re.search(r"目录页（PDF 页）：([^\n]*)", summary)
+                    if match:
+                        info["toc_pages"] = [
+                            int(value) for value in re.findall(r"\d+", match.group(1))
+                        ]
+                if "entry_count" not in info:
+                    match = re.search(r"目录条目：\s*(\d+)", summary)
+                    if match:
+                        info["entry_count"] = int(match.group(1))
+                if "matched_count" not in info:
+                    match = re.search(r"匹配：\s*(\d+)\s*/", summary)
+                    if match:
+                        info["matched_count"] = int(match.group(1))
+            except OSError:
+                pass
+        return info
+
+    def _serve_artifact_list(self) -> None:
+        self._send_json(HTTPStatus.OK, {"ok": True, "runs": self._artifact_runs()})
+
+    def _serve_artifact_resource(self, path: str) -> None:
+        parts = path.split("/")
+        if len(parts) != 5 or parts[:3] != ["", "api", "artifacts"]:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
+            return
+        identifier, resource = parts[3], parts[4]
+        directory = getattr(self.server, "artifacts_by_id", {}).get(identifier)
+        if not directory:
+            # 服务重启后浏览器可能直接带着旧 id 请求，先重建索引再查一次
+            self._artifact_runs()
+            directory = self.server.artifacts_by_id.get(identifier)
+        if not directory:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown artifact run"})
+            return
+        if resource == "pdf":
+            run_path = os.path.join(directory, "00_run.json")
+            try:
+                with open(run_path, "r", encoding="utf-8") as stream:
+                    pdf_path = json.load(stream).get("pdf")
+            except (OSError, ValueError, TypeError):
+                pdf_path = None
+            if (
+                not pdf_path
+                or not str(pdf_path).lower().endswith(".pdf")
+                or not os.path.isfile(pdf_path)
+            ):
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "PDF 不可用"})
+                return
+            self._send_file(pdf_path, "application/pdf")
+            return
+        if resource not in _ARTIFACT_FILES:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Artifact file not allowed"})
+            return
+        target = os.path.join(directory, resource)
+        if not os.path.isfile(target):
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Artifact file not found"})
+            return
+        content_type = "application/json; charset=utf-8" if resource.endswith(".json") else "text/plain; charset=utf-8"
+        self._send_file(target, content_type)
+
+    def _send_file(self, path: str, content_type: str) -> None:
+        with open(path, "rb") as stream:
+            data = stream.read()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
 
     # ----------------------------------------------------------------- POST
     def do_POST(self) -> None:  # noqa: N802
@@ -1110,12 +1271,15 @@ class _BookServer(ThreadingHTTPServer):
         base_config: Config,
         mineru_dir: Optional[str] = None,
         sample_path: Optional[str] = None,
+        artifacts_roots: Optional[Sequence[str]] = None,
     ):
         super().__init__(address, _Handler)
         _Handler.offline = base_config.offline
         _Handler.base_config = base_config
         _Handler.mineru_dir = mineru_dir
         _Handler.sample_path = sample_path
+        self.artifacts_roots = [os.path.abspath(root) for root in (artifacts_roots or [])]
+        self.artifacts_by_id: Dict[str, str] = {}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1139,6 +1303,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--mineru-dir",
         default=None,
         help="MinerU 产物目录，默认读取 ~/MinerU 或 PDFBP_MINERU_DIR",
+    )
+    parser.add_argument(
+        "--artifacts-root",
+        action="append",
+        default=[],
+        help="额外扫描的 artifacts 根目录（可重复指定）",
     )
     parser.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     args = parser.parse_args(argv)
@@ -1164,6 +1334,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         base_config=base_config,
         mineru_dir=args.mineru_dir,
         sample_path=sample,
+        artifacts_roots=args.artifacts_root,
     )
     url = "http://%s:%d/" % (args.host, args.port)
     mode = "在线模型可用" if (base_config.llm_ready or base_config.vlm_ready) else "离线规则路径"

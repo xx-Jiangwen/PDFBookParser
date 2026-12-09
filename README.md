@@ -209,6 +209,16 @@ GitHub Pages 是纯静态环境，因此部署后的页面会自动使用内置�
 python3 -m unittest discover -s tests -v
 ```
 
+## 调试查看器
+
+启动本地服务后，在首页右上方打开“调试查看器”。服务默认扫描仓库 `output/` 和本地结果缓存；其他 artifacts 根目录可重复传入：
+
+```bash
+python3 -m pdfbookparser.server --artifacts-root /path/to/runs --artifacts-root /another/runs
+```
+
+也可以直接在调试页选择 `.artifacts` 文件夹，在静态部署或 GitHub Pages 上查看中间结果。PDF 预览需要从本地服务运行中读取可用的原 PDF；文件夹模式可额外选择本地 PDF。
+
 ## 目录
 
 ```

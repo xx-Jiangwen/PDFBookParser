@@ -378,6 +378,18 @@ body[data-workspace="compare"] #compare .section-head {
   flex: none;
 }
 
+.header-debug-link {
+  color: var(--muted, #77818a);
+  font-size: 11px;
+  text-decoration: none;
+  opacity: 0.72;
+}
+
+.header-debug-link:hover {
+  color: var(--ink, #26343e);
+  opacity: 1;
+}
+
 .backend-pill {
   display: inline-flex;
   align-items: center;

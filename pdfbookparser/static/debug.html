@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>中间结果调试查看器 · 书构</title>
+  <link rel="stylesheet" href="debug.css">
+  <script defer src="vendor/pdfjs/build/pdf.min.js"></script>
+  <script defer src="debug.js"></script>
+</head>
+<body>
+  <header class="debug-header">
+    <div>
+      <a href="index.html">← 返回解析页</a>
+      <h1>中间结果调试查看器</h1>
+      <p>逐阶段检查目录识别、抽取、匹配和模型请求，也可对比两次运行。</p>
+    </div>
+    <div class="source-tools">
+      <label>本地服务运行 <select id="runSelect"><option value="">加载中…</option></select></label>
+      <button id="refreshRuns" type="button">刷新列表</button>
+      <label class="folder-label">或选 artifacts 文件夹 <input id="folderInput" type="file" webkitdirectory multiple></label>
+      <label class="folder-label">本地 PDF（可选） <input id="pdfInput" type="file" accept="application/pdf"></label>
+    </div>
+  </header>
+  <main class="debug-layout">
+    <section class="debug-main">
+      <div class="run-bar">
+        <strong id="runName">尚未加载运行</strong>
+        <span id="runMeta"></span>
+      </div>
+      <nav class="debug-tabs" id="tabs" aria-label="中间结果标签页"></nav>
+      <div id="view" class="debug-view"><p class="empty">选择服务运行或本地 artifacts 文件夹。</p></div>
+      <section class="compare-box">
+        <h2>对比两次运行</h2>
+        <div class="compare-selects">
+          <label>运行 A <select id="compareA"></select></label>
+          <label>运行 B <select id="compareB"></select></label>
+          <button id="compareButton" type="button">生成对比</button>
+        </div>
+        <div id="compareView"></div>
+      </section>
+    </section>
+    <aside class="preview-panel">
+      <div class="preview-head"><strong id="previewTitle">页面预览</strong><span id="previewMessage">点击任意 PDF 页码</span></div>
+      <div class="preview-scroll"><canvas id="pdfCanvas"></canvas></div>
+    </aside>
+  </main>
+</body>
+</html>
