@@ -267,6 +267,29 @@ def render_backfill_md(refinements: Sequence[Dict[str, Any]], gap_meta: Dict[str
         lines.append("- 无重复栏目")
     for title, count in recurring_titles.items():
         lines.append("- %s：%s 次" % (title, count))
+
+    lines.extend(["", "# 树不变量", ""])
+    violation_count = int(gap_meta.get("invariant_violations") or 0)
+    lines.append("- 违反数：%d" % violation_count)
+    for violation in gap_meta.get("invariant_violation_details", []):
+        if violation.get("type") == "depth_level_mismatch":
+            lines.append(
+                "- 深度/层级不一致：%s，depth=%s，level=%s，%s" % (
+                    violation.get("title"),
+                    violation.get("depth"),
+                    violation.get("level"),
+                    page_label(violation.get("page_start")),
+                )
+            )
+        elif violation.get("type") == "page_order":
+            lines.append(
+                "- 页序倒退：%s（%s）→ %s（%s）" % (
+                    violation.get("previous_title"),
+                    page_label(violation.get("previous_page_start")),
+                    violation.get("title"),
+                    page_label(violation.get("page_start")),
+                )
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -426,6 +449,26 @@ def write_run_artifacts(
         json.dumps(call, ensure_ascii=False) + "\n" for call in gateway.call_records
     )
     writer.write_text("llm_calls.jsonl", calls_jsonl)
+    invariant_lines = [
+        "- 树不变量违反：%s" % gap_meta.get("invariant_violations", 0)
+    ]
+    for violation in gap_meta.get("invariant_violation_details", [])[:5]:
+        if violation.get("type") == "depth_level_mismatch":
+            invariant_lines.append(
+                "- 树不变量：%s depth=%s level=%s" % (
+                    violation.get("title"),
+                    violation.get("depth"),
+                    violation.get("level"),
+                )
+            )
+        elif violation.get("type") == "page_order":
+            invariant_lines.append(
+                "- 树不变量：%s 页序 %s → %s" % (
+                    violation.get("previous_title"),
+                    violation.get("previous_page_start"),
+                    violation.get("page_start"),
+                )
+            )
     summary = [
         "# 解析摘要", "",
         "- 目录页（PDF 页）：%s" % ", ".join(str(index + 1) for index in toc_pages),
@@ -449,6 +492,7 @@ def write_run_artifacts(
         "", "## 需要人工关注", "",
         "- 弱匹配：%s" % match_stats.get("weak_count", 0),
         "- 未匹配目录项：%s" % match_stats.get("unmatched_catalog_count", 0),
+    ] + invariant_lines + [
         "- 降级原因：%s" % ("；".join(gateway.degraded) if gateway.degraded else "无"),
         "- 跨块去重：%d 条" % len(toc_meta.get("deduplicated", [])), "",
     ])

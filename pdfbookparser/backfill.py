@@ -336,6 +336,51 @@ def _insertion_level(
     return min(6, max(inferred_level, previous_catalog.level + 1))
 
 
+def _with_tree_invariants(
+    root: TocNode,
+    result: Dict[str, Any],
+) -> Dict[str, Any]:
+    violations: List[Dict[str, Any]] = []
+    rows: List[Tuple[int, TocNode]] = []
+
+    def walk(node: TocNode, depth: int) -> None:
+        for child in node.children:
+            child_depth = depth + 1
+            if child_depth != child.level:
+                violations.append(
+                    {
+                        "type": "depth_level_mismatch",
+                        "title": child.title,
+                        "depth": child_depth,
+                        "level": child.level,
+                        "page_start": child.page_start,
+                    }
+                )
+            rows.append((child_depth, child))
+            walk(child, child_depth)
+
+    walk(root, 0)
+    for (_, previous), (_, current) in zip(rows, rows[1:]):
+        if (
+            previous.page_start is not None
+            and current.page_start is not None
+            and current.page_start < previous.page_start
+        ):
+            violations.append(
+                {
+                    "type": "page_order",
+                    "previous_title": previous.title,
+                    "previous_page_start": previous.page_start,
+                    "title": current.title,
+                    "page_start": current.page_start,
+                }
+            )
+
+    result["invariant_violations"] = len(violations)
+    result["invariant_violation_details"] = violations[:20]
+    return result
+
+
 def fill_catalog_gaps(
     root: TocNode,
     items: Sequence[TocItem],
@@ -351,28 +396,34 @@ def fill_catalog_gaps(
     匹配关系；目录页之前的前置内容不补入，避免把封面/出版说明当成章。
     """
     if not config.catalog_gap_fill:
-        return {
-            "enabled": False,
-            "count": 0,
-            "items": [],
-            "inserted": [],
-            "merged_recurring": [],
-            "merged_prefix": [],
-            "recurring_titles": {},
-        }
+        return _with_tree_invariants(
+            root,
+            {
+                "enabled": False,
+                "count": 0,
+                "items": [],
+                "inserted": [],
+                "merged_recurring": [],
+                "merged_prefix": [],
+                "recurring_titles": {},
+            },
+        )
 
     nodes = root.walk()[1:]
     if len(nodes) != len(items):
-        return {
-            "enabled": True,
-            "count": 0,
-            "items": [],
-            "inserted": [],
-            "merged_recurring": [],
-            "merged_prefix": [],
-            "recurring_titles": {},
-            "skipped_reason": "catalog_tree_mismatch",
-        }
+        return _with_tree_invariants(
+            root,
+            {
+                "enabled": True,
+                "count": 0,
+                "items": [],
+                "inserted": [],
+                "merged_recurring": [],
+                "merged_prefix": [],
+                "recurring_titles": {},
+                "skipped_reason": "catalog_tree_mismatch",
+            },
+        )
 
     parent_map: Dict[int, TocNode] = {}
     for parent in root.walk():
@@ -391,16 +442,19 @@ def fill_catalog_gaps(
     ]
     anchors.sort(key=lambda item: item["content_index"])
     if not anchors:
-        return {
-            "enabled": True,
-            "count": 0,
-            "items": [],
-            "inserted": [],
-            "merged_recurring": [],
-            "merged_prefix": [],
-            "recurring_titles": {},
-            "skipped_no_anchor": len(sections) - len(matched_content),
-        }
+        return _with_tree_invariants(
+            root,
+            {
+                "enabled": True,
+                "count": 0,
+                "items": [],
+                "inserted": [],
+                "merged_recurring": [],
+                "merged_prefix": [],
+                "recurring_titles": {},
+                "skipped_no_anchor": len(sections) - len(matched_content),
+            },
+        )
 
     first_content = anchors[0]["content_index"]
     last_content = anchors[-1]["content_index"]
@@ -610,6 +664,7 @@ def fill_catalog_gaps(
             insert_at = len(parent.children)
 
         parent.children.insert(insert_at, node)
+        parent_map[id(node)] = parent
         node.metadata["catalog_parent"] = parent.title if parent is not root else None
 
         _mark_section(
@@ -640,22 +695,25 @@ def fill_catalog_gaps(
 
     _fill_node_pages(root)
     attach_meta["inferred_sections"] = inserted
-    return {
-        "enabled": True,
-        "count": len(inserted),
-        "items": inserted,
-        "inserted": inserted,
-        "merged_recurring": merged_recurring,
-        "merged_prefix": merged_prefix,
-        "recurring_titles": {
-            recurring_displays[key]: count
-            for key, count in sorted(
-                recurring_counts.items(),
-                key=lambda item: (-item[1], item[0]),
-            )
+    return _with_tree_invariants(
+        root,
+        {
+            "enabled": True,
+            "count": len(inserted),
+            "items": inserted,
+            "inserted": inserted,
+            "merged_recurring": merged_recurring,
+            "merged_prefix": merged_prefix,
+            "recurring_titles": {
+                recurring_displays[key]: count
+                for key, count in sorted(
+                    recurring_counts.items(),
+                    key=lambda item: (-item[1], item[0]),
+                )
+            },
+            "skipped_front_matter": skipped_front_matter,
         },
-        "skipped_front_matter": skipped_front_matter,
-    }
+    )
 
 
 def _fill_node_pages(root: TocNode) -> None:

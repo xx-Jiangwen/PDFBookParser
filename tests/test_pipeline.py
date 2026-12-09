@@ -192,6 +192,48 @@ def _recurring_gap_fixture():
     return pages
 
 
+def _multi_child_gap_fixture():
+    flat = [
+        {"type": "text", "text": "封面", "page_idx": 0, "text_level": 1},
+        {"type": "text", "text": "目录", "page_idx": 1, "text_level": 1},
+        {
+            "type": "text",
+            "text": "第一章 总论 . . . 3\n1. 节 A . . . 3\n2. 节 B . . . 8",
+            "page_idx": 1,
+        },
+        {"type": "text", "text": "第一章 总论", "page_idx": 2, "text_level": 1},
+        {"type": "text", "text": "1. 节 A", "page_idx": 2, "text_level": 2},
+        {"type": "text", "text": "甲正文", "page_idx": 2},
+        {"type": "text", "text": "小标题甲", "page_idx": 3, "text_level": 3},
+        {"type": "text", "text": "乙正文", "page_idx": 3},
+        {"type": "text", "text": "小标题乙", "page_idx": 4, "text_level": 3},
+        {"type": "text", "text": "丙正文", "page_idx": 4},
+        {"type": "text", "text": "小标题丙", "page_idx": 5, "text_level": 3},
+        {"type": "text", "text": "丁正文", "page_idx": 5},
+        {"type": "text", "text": "2. 节 B", "page_idx": 7, "text_level": 2},
+        {"type": "text", "text": "节 B 正文", "page_idx": 7},
+    ]
+    pages = []
+    for page_idx in range(8):
+        page_blocks = []
+        for block in flat:
+            if block["page_idx"] != page_idx:
+                continue
+            is_title = bool(block.get("text_level"))
+            content_key = "title_content" if is_title else "paragraph_content"
+            content = {content_key: [{"type": "text", "content": block["text"]}]}
+            if is_title:
+                content["level"] = block["text_level"]
+            page_blocks.append(
+                {
+                    "type": "title" if is_title else "paragraph",
+                    "content": content,
+                }
+            )
+        pages.append(page_blocks)
+    return pages
+
+
 class MineruFormatTest(unittest.TestCase):
     def test_v1_is_rejected_and_v2_normalizes(self):
         _, meta_v2 = normalize_mineru(_v2_fixture())
@@ -609,6 +651,79 @@ class CatalogGapFillTest(unittest.TestCase):
         self.assertEqual(_insertion_level(numbered_chapter, previous), 1)
         self.assertEqual(_insertion_level(numbered_section, previous), 2)
 
+    def test_consecutive_same_level_gaps_stay_under_nearest_section(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = os.path.join(tmp, "content_list.json")
+            with open(input_path, "w", encoding="utf-8") as fh:
+                json.dump(_multi_child_gap_fixture(), fh, ensure_ascii=False)
+            document = parse_pdf_book(
+                Config(
+                    input_path=input_path,
+                    output_path=os.path.join(tmp, "out.json"),
+                    offline=True,
+                )
+            )
+
+        chapter = next(
+            child for child in document["children"]
+            if child["title"] == "第一章 总论"
+        )
+        self.assertEqual(
+            [child["title"] for child in chapter["children"]],
+            ["1. 节 A", "2. 节 B"],
+        )
+        section_a = chapter["children"][0]
+        self.assertEqual(
+            [child["title"] for child in section_a["children"]],
+            ["小标题甲", "小标题乙", "小标题丙"],
+        )
+        self.assertEqual(
+            [child["page_start"] for child in section_a["children"]],
+            [3, 4, 5],
+        )
+
+        rows = []
+
+        def walk(node, depth=0):
+            for child in node["children"]:
+                rows.append((depth + 1, child["level"], child["page_start"]))
+                walk(child, depth + 1)
+
+        walk(document)
+        self.assertTrue(all(depth == level for depth, level, _ in rows))
+        pages = [page for _, _, page in rows if page is not None]
+        self.assertEqual(pages, sorted(pages))
+        self.assertEqual(
+            document["metadata"]["gap_fill"]["invariant_violations"],
+            0,
+        )
+
+    def test_tree_invariant_check_detects_depth_and_page_order(self):
+        from pdfbookparser.backfill import _with_tree_invariants
+
+        root = TocNode(
+            title="根",
+            level=0,
+            children=[
+                TocNode(
+                    title="层级错误",
+                    level=2,
+                    page_start=5,
+                    children=[
+                        TocNode(title="子节点", level=3, page_start=6),
+                    ],
+                ),
+                TocNode(title="页序倒退", level=2, page_start=4),
+            ],
+        )
+        result = _with_tree_invariants(root, {})
+        types = {
+            item["type"]
+            for item in result["invariant_violation_details"]
+        }
+        self.assertEqual(result["invariant_violations"], 4)
+        self.assertEqual(types, {"depth_level_mismatch", "page_order"})
+
 
 class ArtifactRenderingTest(unittest.TestCase):
     def test_tree_and_backfill_show_prefix_reason_and_merged_fields(self):
@@ -663,12 +778,24 @@ class ArtifactRenderingTest(unittest.TestCase):
                     }
                 ],
                 "recurring_titles": {"问题": 3},
+                "invariant_violations": 1,
+                "invariant_violation_details": [
+                    {
+                        "type": "depth_level_mismatch",
+                        "title": "参考系",
+                        "depth": 1,
+                        "level": 3,
+                        "page_start": 16,
+                    }
+                ],
             },
         )
         self.assertIn("荆轲：L1 → L2；正文更深", backfill_markdown)
         self.assertIn("并入「第一章」", backfill_markdown)
         self.assertIn("孟尝君列传 第十五」的 title_prefix", backfill_markdown)
         self.assertIn("问题：3 次", backfill_markdown)
+        self.assertIn("违反数：1", backfill_markdown)
+        self.assertIn("参考系，depth=1，level=3", backfill_markdown)
 
 
 class EmbeddingBatchTest(unittest.TestCase):
