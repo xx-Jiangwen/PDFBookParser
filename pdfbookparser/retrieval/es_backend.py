@@ -17,6 +17,8 @@ from ..config import Config
 from .backend import QueryInput, RecallHit
 
 _PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+SCHEMA_VERSION = 2
+_BIGRAM_ANALYZER = "pdfbp_bigram"
 
 
 class ElasticsearchError(RuntimeError):
@@ -249,6 +251,7 @@ class ElasticsearchBackend:
         self.nodes_index = self.prefix + "_nodes"
         self.chunks_index = self.prefix + "_chunks"
         self._analyzer: Optional[Dict[str, str]] = None
+        self._schema_warning_cache: Optional[List[str]] = None
 
     def close(self) -> None:
         return None
@@ -324,17 +327,26 @@ class ElasticsearchBackend:
         settings: Dict[str, Any] = {
             "number_of_shards": 1,
             "number_of_replicas": 0,
+            "analysis": {
+                "analyzer": {
+                    _BIGRAM_ANALYZER: {
+                        "type": "custom",
+                        "tokenizer": "standard",
+                        "filter": ["cjk_width", "lowercase", "cjk_bigram"],
+                    }
+                }
+            },
         }
         if analyzer["kind"] == "cjk":
-            settings["analysis"] = {
-                "analyzer": {
+            settings["analysis"]["analyzer"].update(
+                {
                     "pdfbp_text": {
                         "type": "custom",
                         "tokenizer": "standard",
                         "filter": ["cjk_width", "lowercase", "cjk_bigram"],
                     }
                 }
-            }
+            )
         return settings
 
     def _text_fields(self) -> Dict[str, Any]:
@@ -343,6 +355,13 @@ class ElasticsearchBackend:
             "type": "text",
             "analyzer": analyzer["index"],
             "search_analyzer": analyzer["search"],
+            "fields": {
+                "bigram": {
+                    "type": "text",
+                    "analyzer": _BIGRAM_ANALYZER,
+                    "search_analyzer": _BIGRAM_ANALYZER,
+                }
+            },
         }
 
     def _create_index(self, index: str, mappings: Dict[str, Any]) -> None:
@@ -360,6 +379,7 @@ class ElasticsearchBackend:
                     "_meta": {
                         "pdfbookparser": {
                             "index_prefix": self.prefix,
+                            "schema_version": SCHEMA_VERSION,
                             "analyzer": analyzer["kind"],
                             "index_analyzer": analyzer["index"],
                             "search_analyzer": analyzer["search"],
@@ -368,6 +388,43 @@ class ElasticsearchBackend:
                 },
             },
         )
+
+    def _index_meta(self, index: str) -> Dict[str, Any]:
+        if not self._index_exists(index):
+            return {}
+        response = self.transport.request(
+            "GET",
+            "/%s/_mapping" % urllib.parse.quote(index),
+        )
+        mappings = response.get(index, {}).get("mappings", {})
+        metadata = mappings.get("_meta", {}).get("pdfbookparser", {})
+        return metadata if isinstance(metadata, dict) else {}
+
+    def schema_warnings(self) -> List[str]:
+        """Warn when an existing project index predates the current mapping."""
+        if self._schema_warning_cache is not None:
+            return list(self._schema_warning_cache)
+        warnings = []
+        for index in (self.books_index, self.nodes_index, self.chunks_index):
+            metadata = self._index_meta(index)
+            if not metadata:
+                continue
+            version = int(metadata.get("schema_version") or 0)
+            if version != SCHEMA_VERSION:
+                warnings.append(
+                    "%s 的映射 schema_version=%s，当前需要 %s；"
+                    "请使用 migrate --from sqlite --to es --replace 重建索引"
+                    % (index, version or "unknown", SCHEMA_VERSION)
+                )
+        self._schema_warning_cache = list(warnings)
+        return warnings
+
+    def rebuild_schema(self) -> None:
+        """Delete and recreate all project-owned retrieval indices."""
+        for index in (self.books_index, self.nodes_index, self.chunks_index):
+            self.delete_index(index)
+        self._schema_warning_cache = None
+        self.ensure_schema()
 
     def ensure_schema(self) -> None:
         text = self._text_fields()
@@ -977,6 +1034,44 @@ class ElasticsearchBackend:
             clauses.append({"range": {"level": level_range}})
         return clauses
 
+    @staticmethod
+    def _bigram_fields(fields: Sequence[str]) -> List[str]:
+        result = []
+        for field in fields:
+            if "^" in field:
+                name, boost = field.split("^", 1)
+                result.append(name + ".bigram^" + boost)
+            else:
+                result.append(field + ".bigram")
+        return result
+
+    def _bm25_must(
+        self,
+        text: str,
+        fields: Sequence[str],
+        variant: str,
+    ) -> Dict[str, Any]:
+        base = {
+            "query": text,
+            "fields": list(fields),
+            "type": "best_fields",
+        }
+        bigram = {
+            "query": text,
+            "fields": self._bigram_fields(fields),
+            "type": "best_fields",
+        }
+        if variant == "bigram":
+            return {"multi_match": bigram}
+        if variant == "combined":
+            should = [{"multi_match": base}, {"multi_match": bigram}]
+            if self._detect_analyzer()["kind"] == "ik":
+                should[0]["multi_match"]["analyzer"] = "ik_max_word"
+            return {"bool": {"should": should, "minimum_should_match": 1}}
+        if variant == "ik_max_word" and self._detect_analyzer()["kind"] == "ik":
+            base["analyzer"] = "ik_max_word"
+        return {"multi_match": base}
+
     def bm25_chunks(
         self,
         query: Union[QueryInput, Sequence[str]],
@@ -986,23 +1081,21 @@ class ElasticsearchBackend:
         text, _tokens = self._query(query)
         title_weight = float(filters.get("title_weight", 2.0))
         body_weight = float(filters.get("body_weight", 1.0))
+        variant = str(filters.get("bm25_variant") or "ik_smart")
         body = {
             "size": int(size),
             "track_total_hits": False,
             "_source": ["chunk_id"],
             "query": {
                 "bool": {
-                    "must": {
-                        "multi_match": {
-                            "query": text,
-                            "fields": [
-                                "title_path^%s" % title_weight,
-                                "text^%s" % body_weight,
-                            ],
-                            "type": "best_fields",
-                            "minimum_should_match": "50%",
-                        }
-                    },
+                    "must": self._bm25_must(
+                        text,
+                        [
+                            "title_path^%s" % title_weight,
+                            "text^%s" % body_weight,
+                        ],
+                        variant,
+                    ),
                     "filter": self._filter_clauses(filters),
                 }
             },
@@ -1047,23 +1140,21 @@ class ElasticsearchBackend:
         text, _tokens = self._query(query)
         title_weight = float(filters.get("title_weight", 2.0))
         lead_weight = float(filters.get("lead_weight", 1.0))
+        variant = str(filters.get("bm25_variant") or "ik_smart")
         body = {
             "size": int(size),
             "track_total_hits": False,
             "_source": ["node_id"],
             "query": {
                 "bool": {
-                    "must": {
-                        "multi_match": {
-                            "query": text,
-                            "fields": [
-                                "title_path^%s" % title_weight,
-                                "lead^%s" % lead_weight,
-                            ],
-                            "type": "best_fields",
-                            "minimum_should_match": "50%",
-                        }
-                    },
+                    "must": self._bm25_must(
+                        text,
+                        [
+                            "title_path^%s" % title_weight,
+                            "lead^%s" % lead_weight,
+                        ],
+                        variant,
+                    ),
                     "filter": self._filter_clauses(filters),
                 }
             },

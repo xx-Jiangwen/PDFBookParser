@@ -66,7 +66,12 @@ class FakeEsTransport:
             return {
                 index: {
                     "mappings": {
-                        "properties": dict(self.mappings.get(index, {}))
+                        "properties": dict(self.mappings.get(index, {})),
+                        "_meta": (
+                            self.indices.get(index, {})
+                            .get("mappings", {})
+                            .get("_meta", {})
+                        ),
                     }
                 }
             }
@@ -158,6 +163,14 @@ class ElasticsearchRequestTest(unittest.TestCase):
             chunks_create["mappings"]["_meta"]["pdfbookparser"]["analyzer"],
             "ik",
         )
+        self.assertEqual(
+            chunks_create["mappings"]["_meta"]["pdfbookparser"]["schema_version"],
+            2,
+        )
+        self.assertEqual(
+            title_mapping["fields"]["bigram"]["analyzer"],
+            "pdfbp_bigram",
+        )
         cjk_backend, cjk_transport = self.backend(plugins=[])
         cjk_backend.ensure_schema()
         cjk_create = next(
@@ -172,6 +185,10 @@ class ElasticsearchRequestTest(unittest.TestCase):
         self.assertIn(
             "cjk_bigram",
             cjk_create["settings"]["analysis"]["analyzer"]["pdfbp_text"]["filter"],
+        )
+        self.assertIn(
+            "pdfbp_bigram",
+            cjk_create["settings"]["analysis"]["analyzer"],
         )
 
     def test_bulk_ndjson_and_vector_mapping(self):
@@ -276,6 +293,7 @@ class ElasticsearchRequestTest(unittest.TestCase):
         )
         multi_match = bm25_body["query"]["bool"]["must"]["multi_match"]
         self.assertEqual(multi_match["query"], "牛顿第二定律")
+        self.assertNotIn("minimum_should_match", multi_match)
         filters_body = bm25_body["query"]["bool"]["filter"]
         self.assertIn({"term": {"ancestor_ids": "book-a:2"}}, filters_body)
         self.assertIn({"range": {"level": {"gte": 2, "lte": 3}}}, filters_body)
@@ -306,6 +324,122 @@ class ElasticsearchRequestTest(unittest.TestCase):
             node_body["query"]["bool"]["must"]["multi_match"]["query"],
             "第一章",
         )
+        self.assertNotIn(
+            "minimum_should_match",
+            node_body["query"]["bool"]["must"]["multi_match"],
+        )
+
+    def test_bm25_query_variants(self):
+        backend, transport = self.backend(plugins=["analysis-ik"])
+        backend.ensure_schema()
+        filters = {
+            "book_ids": ["book-a"],
+            "bm25_variant": "ik_max_word",
+            "title_weight": 2.0,
+            "body_weight": 1.0,
+        }
+        backend.bm25_chunks(
+            QueryInput(text="牛顿为何重要", tokens=("牛顿",)),
+            filters,
+            5,
+        )
+        body = next(
+            payload
+            for method, path, payload, _ in reversed(transport.requests)
+            if path == "/pdfbp_chunks/_search"
+        )
+        self.assertEqual(
+            body["query"]["bool"]["must"]["multi_match"]["analyzer"],
+            "ik_max_word",
+        )
+        filters["bm25_variant"] = "bigram"
+        backend.bm25_chunks(
+            QueryInput(text="牛顿为何重要", tokens=("牛顿",)),
+            filters,
+            5,
+        )
+        body = next(
+            payload
+            for method, path, payload, _ in reversed(transport.requests)
+            if path == "/pdfbp_chunks/_search"
+        )
+        self.assertEqual(
+            body["query"]["bool"]["must"]["multi_match"]["fields"],
+            ["title_path.bigram^2.0", "text.bigram^1.0"],
+        )
+        filters["bm25_variant"] = "combined"
+        backend.bm25_chunks(
+            QueryInput(text="牛顿为何重要", tokens=("牛顿",)),
+            filters,
+            5,
+        )
+        body = next(
+            payload
+            for method, path, payload, _ in reversed(transport.requests)
+            if path == "/pdfbp_chunks/_search"
+        )
+        should = body["query"]["bool"]["must"]["bool"]["should"]
+        self.assertEqual(len(should), 2)
+        self.assertEqual(
+            should[0]["multi_match"]["analyzer"],
+            "ik_max_word",
+        )
+
+    def test_cjk_bm25_variants_use_configured_analysis(self):
+        backend, transport = self.backend(plugins=[], analyzer="cjk")
+        backend.ensure_schema()
+        filters = {
+            "book_ids": ["book-a"],
+            "bm25_variant": "ik_max_word",
+            "title_weight": 2.0,
+            "body_weight": 1.0,
+        }
+        backend.bm25_chunks(
+            QueryInput(text="加速", tokens=("加速",)),
+            filters,
+            5,
+        )
+        body = next(
+            payload
+            for method, path, payload, _ in reversed(transport.requests)
+            if path == "/pdfbp_chunks/_search"
+        )
+        self.assertNotIn(
+            "analyzer",
+            body["query"]["bool"]["must"]["multi_match"],
+        )
+        filters["bm25_variant"] = "combined"
+        backend.bm25_chunks(
+            QueryInput(text="加速", tokens=("加速",)),
+            filters,
+            5,
+        )
+        body = next(
+            payload
+            for method, path, payload, _ in reversed(transport.requests)
+            if path == "/pdfbp_chunks/_search"
+        )
+        should = body["query"]["bool"]["must"]["bool"]["should"]
+        self.assertNotIn("analyzer", should[0]["multi_match"])
+        self.assertIn("text.bigram^1.0", should[1]["multi_match"]["fields"])
+
+    def test_schema_version_warning(self):
+        backend, transport = self.backend(plugins=["analysis-ik"])
+        transport.indices["pdfbp_chunks"] = {
+            "mappings": {
+                "_meta": {
+                    "pdfbookparser": {
+                        "schema_version": 1,
+                    }
+                }
+            }
+        }
+        transport.documents["pdfbp_chunks"] = {}
+        warnings = backend.schema_warnings()
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("schema_version=1", warnings[0])
+        self.assertIn("migrate", warnings[0])
+        self.assertIn("--replace", warnings[0])
 
     def test_prefix_protection_blocks_non_project_index(self):
         backend, transport = self.backend(plugins=[])
@@ -503,13 +637,29 @@ class ElasticsearchRequestTest(unittest.TestCase):
                     es_backend,
                     book_ids=["migration-book"],
                 )
+                rebuilt = migrate_sqlite_to_es(
+                    sqlite_db,
+                    es_backend,
+                    book_ids=["migration-book"],
+                    replace=True,
+                )
             self.assertEqual(result["books"][0]["vectors"], result["books"][0]["chunks"])
+            self.assertEqual(
+                rebuilt["books"][0]["vectors"],
+                rebuilt["books"][0]["chunks"],
+            )
             vector_docs = [
                 value
                 for value in transport.documents["pdfbp_migration_test_chunks"].values()
                 if value.get("vector")
             ]
             self.assertEqual(len(vector_docs), result["books"][0]["vectors"])
+            self.assertEqual(
+                transport.indices["pdfbp_migration_test_chunks"]["mappings"][
+                    "_meta"
+                ]["pdfbookparser"]["schema_version"],
+                2,
+            )
 
 
 if __name__ == "__main__":

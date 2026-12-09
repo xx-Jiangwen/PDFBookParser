@@ -192,6 +192,18 @@ class BackendContract:
         self.assertEqual(vectors[0].item_id, "contract-book:2:1")
         self.assertGreaterEqual(vectors[0].score, vectors[1].score)
 
+    def test_long_query_with_many_missing_terms_returns_match(self):
+        query = "为何牛顿第二定律在实践中必须认真完成"
+        bm25 = self.backend.bm25_chunks(
+            QueryInput(text=query, tokens=tuple(tokenize(query))),
+            self.filters(),
+            10,
+        )
+        self.assertIn(
+            "contract-book:2:0",
+            {hit.item_id for hit in bm25},
+        )
+
     def test_vector_reuse_metadata_and_delete(self):
         existing = self.backend.get_existing_vectors(
             "contract-book",

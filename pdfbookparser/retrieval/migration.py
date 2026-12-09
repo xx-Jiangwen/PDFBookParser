@@ -28,6 +28,17 @@ def migrate_sqlite_to_es(
         error = es_backend.availability_error()
         if error:
             raise RuntimeError(error)
+        existing_ids = {
+            book["book_id"]
+            for book in es_backend.list_books()
+        }
+        if replace and existing_ids:
+            if set(selected) != existing_ids:
+                raise ValueError(
+                    "--replace 重建共享索引时必须迁移现有全部书籍：%s"
+                    % ", ".join(sorted(existing_ids))
+                )
+            es_backend.rebuild_schema()
         copied = []
         for book_id in selected:
             exported = source.export_book(book_id)
