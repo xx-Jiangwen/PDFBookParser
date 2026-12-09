@@ -1,0 +1,87 @@
+{
+  "title": "Synthetic Book",
+  "level": 0,
+  "page_start": 0,
+  "children": [
+    {
+      "title": "1 第一章 起点",
+      "level": 1,
+      "page_start": 2,
+      "children": [
+        {
+          "title": "补充小节",
+          "level": 2,
+          "page_start": 3,
+          "children": [],
+          "metadata": {
+            "source": "inferred",
+            "inferred": true
+          }
+        },
+        {
+          "title": "误抽小节",
+          "level": 2,
+          "page_start": 3,
+          "children": [],
+          "metadata": {
+            "source": "inferred",
+            "inferred": true
+          }
+        },
+        {
+          "title": "练习与应用",
+          "level": 2,
+          "page_start": 3,
+          "children": [],
+          "metadata": {
+            "source": "llm",
+            "toc_page_no": 2,
+            "content_page_start": 3
+          }
+        },
+        {
+          "title": "多余条目",
+          "level": 2,
+          "page_start": 3,
+          "children": [],
+          "metadata": {
+            "source": "llm",
+            "content_page_start": 3
+          }
+        },
+        {
+          "title": "练习与应用",
+          "level": 2,
+          "page_start": 4,
+          "children": [],
+          "metadata": {
+            "source": "llm",
+            "toc_page_no": 3,
+            "content_page_start": 4
+          }
+        }
+      ],
+      "metadata": {
+        "source": "llm",
+        "toc_page_no": 1,
+        "content_page_start": 2
+      }
+    }
+  ],
+  "page_count": 6,
+  "toc_pages": [
+    1
+  ],
+  "metadata": {
+    "source": {
+      "pdf": ""
+    },
+    "model": {
+      "calls": {
+        "llm": 3,
+        "vlm": 1,
+        "embedding": 2
+      }
+    }
+  }
+}

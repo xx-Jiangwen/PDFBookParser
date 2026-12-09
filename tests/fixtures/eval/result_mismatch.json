@@ -1,0 +1,67 @@
+{
+  "title": "Synthetic Book Mismatch",
+  "level": 0,
+  "page_start": 0,
+  "children": [
+    {
+      "title": "1 第一章 起点",
+      "level": 1,
+      "page_start": 3,
+      "children": [
+        {
+          "title": "练习与应用",
+          "level": 1,
+          "page_start": 4,
+          "children": [],
+          "metadata": {
+            "source": "llm",
+            "toc_page_no": 4,
+            "content_page_start": 4
+          }
+        },
+        {
+          "title": "练习与应用",
+          "level": 2,
+          "page_start": 7,
+          "children": [],
+          "metadata": {
+            "source": "llm",
+            "toc_page_no": 3,
+            "content_page_start": 7
+          }
+        },
+        {
+          "title": "另一条多余项",
+          "level": 2,
+          "page_start": 7,
+          "children": [],
+          "metadata": {
+            "source": "llm",
+            "content_page_start": 7
+          }
+        }
+      ],
+      "metadata": {
+        "source": "llm",
+        "toc_page_no": 1,
+        "content_page_start": 3
+      }
+    }
+  ],
+  "page_count": 8,
+  "toc_pages": [
+    2
+  ],
+  "metadata": {
+    "source": {
+      "pdf": ""
+    },
+    "model": {
+      "calls": {
+        "llm": 1,
+        "vlm": 0,
+        "embedding": 0
+      }
+    }
+  }
+}

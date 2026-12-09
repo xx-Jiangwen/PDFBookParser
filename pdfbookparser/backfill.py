@@ -336,10 +336,7 @@ def _insertion_level(
     return min(6, max(inferred_level, previous_catalog.level + 1))
 
 
-def _with_tree_invariants(
-    root: TocNode,
-    result: Dict[str, Any],
-) -> Dict[str, Any]:
+def tree_invariant_violations(root: TocNode) -> List[Dict[str, Any]]:
     violations: List[Dict[str, Any]] = []
     rows: List[Tuple[int, TocNode]] = []
 
@@ -375,7 +372,14 @@ def _with_tree_invariants(
                     "page_start": current.page_start,
                 }
             )
+    return violations
 
+
+def _with_tree_invariants(
+    root: TocNode,
+    result: Dict[str, Any],
+) -> Dict[str, Any]:
+    violations = tree_invariant_violations(root)
     result["invariant_violations"] = len(violations)
     result["invariant_violation_details"] = violations[:20]
     return result

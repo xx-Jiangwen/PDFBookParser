@@ -1,0 +1,38 @@
+{
+  "book_id": "synthetic-book",
+  "pdf_sha256": "",
+  "page_count": 6,
+  "reviewed": false,
+  "reviewer_notes": "Synthetic fixture only.",
+  "toc_pdf_pages": [
+    2
+  ],
+  "entries": [
+    {
+      "title": "1. 第一章 起点",
+      "level": 1,
+      "printed_page": 1,
+      "pdf_page": 3
+    },
+    {
+      "title": "练习与应用",
+      "level": 2,
+      "printed_page": 2,
+      "pdf_page": 4
+    },
+    {
+      "title": "练习与应用",
+      "level": 2,
+      "printed_page": 3,
+      "pdf_page": 5
+    }
+  ],
+  "sections": [
+    {
+      "title": "补充小节",
+      "level": 3,
+      "pdf_page": 4,
+      "parent": "1. 第一章 起点"
+    }
+  ]
+}

@@ -128,8 +128,14 @@ def _overrides(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def main(argv: Optional[list] = None) -> int:
+    arguments = list(argv) if argv is not None else list(sys.argv[1:])
+    if arguments[:1] == ["eval"]:
+        from .evaluation import eval_main
+
+        return eval_main(arguments[1:])
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     if not args.input_path and not args.config:
         parser.error("必须提供 --input 或 --config")
 
