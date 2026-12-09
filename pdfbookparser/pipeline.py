@@ -36,7 +36,7 @@ from .models import (
 )
 from .page_classifier import PageClassifier
 from .pdf import PageImageRenderer, guess_pdf_path
-from .toc import TocBuilder, items_to_tree
+from .toc import TocBuilder, items_to_tree, numbering_level
 
 _LOG = logging.getLogger("pdfbookparser.pipeline")
 
@@ -59,14 +59,58 @@ def _refine_item_levels(
     matches: Sequence[HeadingMatch],
     sections: Sequence[ContentSection],
 ) -> List[Dict[str, Any]]:
+    """Refine only untrusted fallback items using relative body-heading depth."""
     changes: List[Dict[str, Any]] = []
-    for item, match in zip(items, matches):
-        if match.content_index < 0 or match.content_index >= len(sections):
+    match_by_toc = {match.toc_index: match for match in matches}
+    previous_level_one_body_level: Optional[int] = None
+
+    for toc_index, item in enumerate(items):
+        match = match_by_toc.get(toc_index)
+        has_valid_match = bool(
+            match
+            and 0 <= match.content_index < len(sections)
+        )
+        body_level = (
+            sections[match.content_index].level
+            if match and has_valid_match
+            else None
+        )
+
+        is_refineable = bool(
+            item.source == "fallback"
+            and numbering_level(item.title) is None
+            and has_valid_match
+            and body_level is not None
+            and previous_level_one_body_level is not None
+            and item.level != 2
+            and body_level > previous_level_one_body_level
+        )
+        if (
+            not is_refineable
+            and has_valid_match
+            and item.level == 1
+            and body_level is not None
+        ):
+            previous_level_one_body_level = body_level
+        if not is_refineable:
             continue
-        level = sections[match.content_index].level
-        if level and 1 <= level <= 6 and level != item.level:
-            changes.append({"title": item.title, "old_level": item.level, "new_level": level})
-            item.level = level
+
+        old_level = item.level
+        item.level = 2
+        changes.append(
+            {
+                "title": item.title,
+                "old_level": old_level,
+                "new_level": 2,
+                "reason": (
+                    "fallback 条目无编号；正文标题层级 L%d 深于上一 L1 目录项的"
+                    "正文标题层级 L%d" % (body_level, previous_level_one_body_level)
+                ),
+                "source": item.source,
+                "body_level": body_level,
+                "previous_level_one_body_level": previous_level_one_body_level,
+            }
+        )
     return changes
 
 
@@ -198,8 +242,8 @@ class PDFBookParser:
             gap_count = int(gap_meta.get("count") or 0)
             match_stats["inferred_count"] = gap_count
             match_stats["total_catalog_count"] = len(items) + gap_count
-            match_stats["unmatched_content_count"] = max(
-                0, int(match_stats.get("unmatched_content_count") or 0) - gap_count
+            match_stats["unmatched_content_count"] = len(
+                attach_meta.get("unmatched_sections", [])
             )
             gap_summary = {key: value for key, value in gap_meta.items() if key != "items"}
             toc_meta["gap_fill"] = gap_summary

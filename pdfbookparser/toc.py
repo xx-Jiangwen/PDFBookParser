@@ -21,8 +21,12 @@ _LOG = logging.getLogger("pdfbookparser.toc")
 
 _LEADER_RE = re.compile(r"(?:\s*[.．·…]\s*){2,}")
 _TRAILING_PAGE_RE = re.compile(r"^(.*?)(?:\s+|[.．·…]+)\s*(\d{1,4})\s*$")
-_HEADING_NO_RE = re.compile(r"^第[一二三四五六七八九十百千0-9]+[章篇部卷节]")
-_NUMBERING_RE = re.compile(r"^(\d+(?:\.\d+)+)[\s.、]?")
+_CHAPTER_RE = re.compile(r"^第\s*[一二三四五六七八九十百千零〇两\d]+\s*[章篇部卷编]")
+_SECTION_RE = re.compile(r"^第\s*[一二三四五六七八九十百千零〇两\d]+\s*节")
+_VOLUME_RE = re.compile(r"^卷\s*[一二三四五六七八九十百千零〇两\d]+(?:$|\s)")
+_MULTI_NUMBER_RE = re.compile(r"^(\d+(?:[.．]\d+){1,})")
+_SINGLE_NUMBER_RE = re.compile(r"^([1-9])(?:[.．、]\s*|\s+)(?=\D)")
+_CHINESE_NUMBER_RE = re.compile(r"^([一二三四五六七八九十百千零〇两]+)[、.．]\s*(?=\D)")
 
 
 def _clean_title(text: str) -> str:
@@ -31,31 +35,58 @@ def _clean_title(text: str) -> str:
     return text
 
 
-def _infer_level(title: str, previous_level: Optional[int]) -> int:
+def numbering_level(
+    title: str,
+    has_previous_level_one: bool = False,
+) -> Optional[int]:
+    """Return a level derived only from a title's numbering pattern.
+
+    Single Arabic and Chinese number markers are relative: without a previous
+    level-one numbered entry they start at level one, otherwise they mark a
+    subsection. Model and MinerU levels are deliberately not consulted.
+    """
     title = title.strip()
-    numbered = _NUMBERING_RE.match(title)
+    if _SECTION_RE.match(title):
+        return 2
+    if _CHAPTER_RE.match(title) or _VOLUME_RE.match(title):
+        return 1
+
+    numbered = _MULTI_NUMBER_RE.match(title)
     if numbered:
-        return min(6, numbered.group(1).count(".") + 1)
-    if _HEADING_NO_RE.match(title):
+        separators = re.findall(r"[.．]", numbered.group(1))
+        return min(6, len(separators) + 1)
+
+    numbered = _SINGLE_NUMBER_RE.match(title)
+    if numbered:
+        return 2 if has_previous_level_one else 1
+
+    if _CHINESE_NUMBER_RE.match(title):
+        return 2 if has_previous_level_one else 1
+    return None
+
+
+def _infer_level(
+    title: str,
+    previous_level: Optional[int],
+    previous_non_numbered_level: Optional[int] = None,
+    previous_item_numbering_level: Optional[int] = None,
+    has_numbering: bool = False,
+    has_previous_level_one: bool = False,
+) -> int:
+    """Infer a fallback TOC level without cumulative short-title depth."""
+    level = numbering_level(title, has_previous_level_one)
+    if level is not None:
+        return level
+
+    if not has_numbering:
         return 1
-    if re.match(r"^[一二三四五六七八九十]+[、.．]", title):
+    if previous_item_numbering_level == 1 and previous_level == 1:
         return 2
-    if title.startswith(("附", "附录")):
-        return 2
-    if re.search(r"(列传|本纪|世家|表|书)", title) and len(title) >= 4:
-        return 1
-    if title.startswith("卷"):
-        return 1
-    if previous_level and len(title) <= 12:
-        return min(6, previous_level + 1)
-    return previous_level or 1
+    return previous_non_numbered_level or previous_level or 1
 
 
-def parse_toc_text(text: str) -> List[TocItem]:
-    """目录文本降级抽取：逐行识别标题、层级与印刷页码。"""
-    items: List[TocItem] = []
-    previous_level: Optional[int] = None
-
+def _clean_toc_lines(text: str) -> List[Tuple[str, Optional[int]]]:
+    lines: List[Tuple[str, Optional[int]]] = []
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
         if not line or re.fullmatch(r"\d+", line):
@@ -78,9 +109,36 @@ def parse_toc_text(text: str) -> List[TocItem]:
         line = _clean_title(line)
         if not line or re.fullmatch(r"\d+", line):
             continue
+        lines.append((line, page_no))
+    return lines
 
-        level = _infer_level(line, previous_level)
+
+def parse_toc_text(text: str) -> List[TocItem]:
+    """目录文本降级抽取：逐行识别标题、层级与印刷页码。"""
+    items: List[TocItem] = []
+    previous_level: Optional[int] = None
+    previous_non_numbered_level: Optional[int] = None
+    previous_item_numbering_level: Optional[int] = None
+    lines = _clean_toc_lines(text)
+    has_numbering = any(numbering_level(line) is not None for line, _ in lines)
+    has_previous_level_one = False
+
+    for line, page_no in lines:
+        item_numbering_level = numbering_level(line, has_previous_level_one)
+        level = _infer_level(
+            line,
+            previous_level,
+            previous_non_numbered_level=previous_non_numbered_level,
+            previous_item_numbering_level=previous_item_numbering_level,
+            has_numbering=has_numbering,
+            has_previous_level_one=has_previous_level_one,
+        )
+        if item_numbering_level is None:
+            previous_non_numbered_level = level
+        elif item_numbering_level == 1:
+            has_previous_level_one = True
         previous_level = level
+        previous_item_numbering_level = item_numbering_level
         # Printed numbering cannot identify the PDF physical page when covers,
         # roman-numbered front matter, or inserted pages exist. Keep it as evidence
         # and leave physical page resolution to matched body headings.
