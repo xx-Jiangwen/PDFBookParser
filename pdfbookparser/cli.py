@@ -512,6 +512,10 @@ def main(argv: Optional[list] = None) -> int:
         from .retrieval_evaluation import retrieval_eval_main
 
         return retrieval_eval_main(arguments[1:])
+    if arguments[:1] == ["eval-retrieval-p3b2"]:
+        from .retrieval_experiments import p3b2_main
+
+        return p3b2_main(arguments[1:])
     if arguments[:1] and arguments[0] in {
         "index",
         "search",
