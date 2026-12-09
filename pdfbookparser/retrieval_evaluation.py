@@ -1005,6 +1005,9 @@ def run_evaluation(
                 "questions": len(questions),
                 "has_unreviewed": has_auto,
                 "fingerprint": dataset.get("index_fingerprint"),
+                "model": dataset.get("model"),
+                "seed": dataset.get("seed"),
+                "prompt_version": dataset.get("prompt_version"),
             }
         )
     rows_by_run: Dict[str, List[Dict[str, Any]]] = {}
@@ -1391,6 +1394,40 @@ def render_retrieval_report(report: Mapping[str, Any]) -> str:
     )
     lines = [
         title,
+        "",
+        "- 数据集：%s" % "；".join(
+            "%s（%d 题，%s）" % (
+                item.get("book_id"),
+                int(item.get("questions") or 0),
+                "含未审核题" if item.get("has_unreviewed") else "已审核题",
+            )
+            for item in report.get("datasets", [])
+        ),
+        "- 生成模型：%s；种子：%s" % (
+            " / ".join(
+                sorted(
+                    {
+                        str(item.get("model"))
+                        for item in report.get("datasets", [])
+                        if item.get("model")
+                    }
+                )
+            )
+            or "—",
+            report.get("seed"),
+        ),
+        "- 提示词版本：%s" % (
+            " / ".join(
+                sorted(
+                    {
+                        str(item.get("prompt_version"))
+                        for item in report.get("datasets", [])
+                        if item.get("prompt_version")
+                    }
+                )
+            )
+            or "—"
+        ),
         "",
         "## 摘要结论",
         "",
