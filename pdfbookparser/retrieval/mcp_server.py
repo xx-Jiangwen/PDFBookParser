@@ -318,6 +318,7 @@ def mcp_main(argv: Optional[list] = None) -> int:
     parser.add_argument("--es-password")
     parser.add_argument("--es-index-prefix")
     parser.add_argument("--es-analyzer", choices=["auto", "ik", "cjk"])
+    parser.add_argument("--es-use-proxy", choices=["auto", "true", "false"])
     parser.add_argument("--es-timeout", type=float)
     args = parser.parse_args(argv)
     logging.basicConfig(
@@ -334,6 +335,7 @@ def mcp_main(argv: Optional[list] = None) -> int:
             "es_password": args.es_password,
             "es_index_prefix": args.es_index_prefix,
             "es_analyzer": args.es_analyzer,
+            "es_use_proxy": args.es_use_proxy,
             "es_timeout": args.es_timeout,
         },
     )

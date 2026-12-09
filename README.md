@@ -275,6 +275,7 @@ Elasticsearch 配置：
 - `es_api_key` 或 `es_user` + `es_password`
 - `es_index_prefix` / `PDFBP_ES_INDEX_PREFIX`，默认 `pdfbp`
 - `es_analyzer` / `PDFBP_ES_ANALYZER`：`auto`、`ik`、`cjk`
+- `es_use_proxy` / `PDFBP_ES_USE_PROXY`：`auto`、`true`、`false`。默认 `auto` 时，`localhost`、回环地址和私有网段会显式绕过系统代理，公网地址仍尊重系统/环境代理；也可以用 CLI `--es-use-proxy` 强制覆盖。
 - `retrieval_backend` / `PDFBP_RETRIEVAL_BACKEND`：默认 `es`
 
 启动独立开发 ES：

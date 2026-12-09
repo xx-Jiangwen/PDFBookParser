@@ -87,6 +87,7 @@ _ENV_MAP = {
     "PDFBP_ES_PASSWORD": ("es_password", str),
     "PDFBP_ES_INDEX_PREFIX": ("es_index_prefix", str),
     "PDFBP_ES_ANALYZER": ("es_analyzer", str),
+    "PDFBP_ES_USE_PROXY": ("es_use_proxy", _as_stream),
     "PDFBP_ES_TIMEOUT": ("es_timeout", _as_float),
     "PDFBP_RETRIEVAL_BACKEND": ("retrieval_backend", str),
 }
@@ -140,6 +141,7 @@ class Config:
         es_user / es_password: 可选 Basic Auth。
         es_index_prefix: 本项目 ES 索引前缀，所有写操作必须匹配。
         es_analyzer: ``auto`` / ``ik`` / ``cjk``。
+        es_use_proxy: auto/true/false；auto 对回环与私有网段绕过代理。
         es_timeout: Elasticsearch 请求超时。
         retrieval_backend: 默认检索后端 ``es`` 或 ``sqlite``。
     """
@@ -203,6 +205,7 @@ class Config:
     es_password: str = ""
     es_index_prefix: str = "pdfbp"
     es_analyzer: str = "auto"
+    es_use_proxy: Union[str, bool] = "auto"
     es_timeout: float = 30.0
     retrieval_backend: str = "es"
 
@@ -293,6 +296,9 @@ class Config:
         self.es_analyzer = (self.es_analyzer or "auto").strip().lower()
         if self.es_analyzer not in {"auto", "ik", "cjk"}:
             raise ValueError("es_analyzer 必须是 auto、ik 或 cjk")
+        self.es_use_proxy = _as_stream(self.es_use_proxy)
+        if isinstance(self.es_use_proxy, str):
+            self.es_use_proxy = self.es_use_proxy.lower()
         self.es_timeout = max(1.0, float(self.es_timeout))
         self.retrieval_backend = (
             self.retrieval_backend or "es"

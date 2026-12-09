@@ -53,6 +53,7 @@
   "es_password": "",
   "es_index_prefix": "pdfbp",
   "es_analyzer": "auto",
+  "es_use_proxy": "auto",
   "es_timeout": 30.0,
   "retrieval_backend": "es"
 }

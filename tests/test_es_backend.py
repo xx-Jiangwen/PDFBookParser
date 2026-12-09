@@ -3,6 +3,7 @@
 import json
 import tempfile
 import urllib.error
+import urllib.request
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
@@ -354,13 +355,77 @@ class ElasticsearchRequestTest(unittest.TestCase):
             {},
             body,
         )
-        with patch("urllib.request.urlopen", side_effect=error):
+        class FailingOpener:
+            def open(self, request, timeout=None):
+                raise error
+
+        with patch.object(
+            transport,
+            "_opener_for",
+            return_value=FailingOpener(),
+        ):
             with self.assertRaises(ElasticsearchError) as raised:
                 transport.request("GET", "/x")
         message = str(raised.exception)
         self.assertNotIn("api-secret", message)
         self.assertNotIn("password-secret", message)
         self.assertNotIn("user:secret", message)
+        self.assertEqual(raised.exception.kind, "http")
+
+    def test_proxy_policy_for_loopback_private_public_and_overrides(self):
+        cases = [
+            ("auto", "http://127.0.0.1:9200/", False),
+            ("auto", "http://localhost:9200/", False),
+            ("auto", "http://[::1]:9200/", False),
+            ("auto", "http://192.168.1.5:9200/", False),
+            ("auto", "http://10.0.0.8:9200/", False),
+            ("auto", "https://es.example.com/", True),
+            ("true", "http://127.0.0.1:9200/", True),
+            ("false", "https://es.example.com/", False),
+        ]
+        for setting, url, expected in cases:
+            with self.subTest(setting=setting, url=url):
+                transport = ElasticsearchTransport(
+                    url,
+                    timeout=1,
+                    use_proxy=setting,
+                )
+                with patch("urllib.request.build_opener") as build:
+                    build.return_value = object()
+                    transport._opener_for(url + "x")
+                self.assertEqual(
+                    len(build.call_args.args) == 0,
+                    expected,
+                )
+                if not expected:
+                    self.assertIsInstance(
+                        build.call_args.args[0],
+                        urllib.request.ProxyHandler,
+                    )
+
+    def test_network_error_is_not_reported_as_http_status(self):
+        transport = ElasticsearchTransport(
+            "http://127.0.0.1:1",
+            timeout=1,
+        )
+
+        class RefusedOpener:
+            def open(self, request, timeout=None):
+                raise urllib.error.URLError(
+                    ConnectionRefusedError(61, "Connection refused")
+                )
+
+        with patch.object(
+            transport,
+            "_opener_for",
+            return_value=RefusedOpener(),
+        ):
+            with self.assertRaises(ElasticsearchError) as raised:
+                transport.request("GET", "/")
+        self.assertEqual(raised.exception.kind, "network")
+        self.assertIn("无法连接 Elasticsearch", str(raised.exception))
+        self.assertIn("Connection refused", str(raised.exception))
+        self.assertNotIn("HTTP 502", str(raised.exception))
 
     def test_default_backend_falls_back_but_explicit_fails(self):
         with tempfile.TemporaryDirectory() as temporary:

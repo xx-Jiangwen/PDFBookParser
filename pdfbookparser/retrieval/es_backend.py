@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import math
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,10 +28,12 @@ class ElasticsearchError(RuntimeError):
         *,
         status: Optional[int] = None,
         url: Optional[str] = None,
+        kind: str = "http",
     ):
         super().__init__(message)
         self.status = status
         self.url = url
+        self.kind = kind
 
 
 def _safe_url(url: str) -> str:
@@ -58,10 +62,13 @@ class ElasticsearchTransport:
         api_key: str = "",
         user: str = "",
         password: str = "",
+        use_proxy: Union[str, bool] = "auto",
     ):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.secrets = [value for value in (api_key, user, password) if value]
+        self.use_proxy_setting = use_proxy
+        self._openers: Dict[bool, Any] = {}
         self.headers = {"Content-Type": "application/json"}
         if api_key:
             self.headers["Authorization"] = "ApiKey " + api_key
@@ -75,6 +82,36 @@ class ElasticsearchTransport:
         for secret in self.secrets:
             text = text.replace(secret, "[REDACTED]")
         return text
+
+    def should_use_proxy(self, url: str) -> bool:
+        setting = self.use_proxy_setting
+        if isinstance(setting, bool):
+            return setting
+        normalized = str(setting or "auto").strip().lower()
+        if normalized == "true":
+            return True
+        if normalized == "false":
+            return False
+        host = urllib.parse.urlsplit(url).hostname or ""
+        if host.lower() == "localhost":
+            return False
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return True
+        return not (address.is_loopback or address.is_private)
+
+    def _opener_for(self, url: str) -> Any:
+        use_proxy = self.should_use_proxy(url)
+        if use_proxy not in self._openers:
+            self._openers[use_proxy] = (
+                urllib.request.build_opener()
+                if use_proxy
+                else urllib.request.build_opener(
+                    urllib.request.ProxyHandler({})
+                )
+            )
+        return self._openers[use_proxy]
 
     def request(
         self,
@@ -99,7 +136,10 @@ class ElasticsearchTransport:
         )
         safe_url = _safe_url(url)
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self._opener_for(url).open(
+                request,
+                timeout=self.timeout,
+            ) as response:
                 raw = response.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             detail = ""
@@ -109,21 +149,41 @@ class ElasticsearchTransport:
                 pass
             detail = self._sanitize(detail)[:1000]
             raise ElasticsearchError(
-                "Elasticsearch 请求失败：HTTP %s %s%s" % (
+                "Elasticsearch HTTP 错误：HTTP %s %s%s" % (
                     exc.code,
                     safe_url,
                     (": " + detail) if detail else "",
                 ),
                 status=exc.code,
                 url=safe_url,
+                kind="http",
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, socket.timeout, socket.gaierror) as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, ConnectionRefusedError):
+                reason_text = "Connection refused"
+            elif isinstance(reason, socket.timeout):
+                reason_text = "连接超时"
+            elif isinstance(reason, socket.gaierror):
+                reason_text = "DNS 解析失败：%s" % reason
+            else:
+                reason_text = str(reason)
+            raise ElasticsearchError(
+                "无法连接 Elasticsearch：%s（%s）" % (
+                    safe_url,
+                    self._sanitize(reason_text),
+                ),
+                url=safe_url,
+                kind="network",
             ) from exc
         except Exception as exc:
             raise ElasticsearchError(
-                "无法连接 Elasticsearch：%s（%s）" % (
+                "Elasticsearch 请求失败：%s（%s）" % (
                     safe_url,
                     self._sanitize(str(exc)),
                 ),
                 url=safe_url,
+                kind="request",
             ) from exc
         if not raw.strip():
             return {}
@@ -152,6 +212,7 @@ class ElasticsearchBackend:
         user: Optional[str] = None,
         password: Optional[str] = None,
         analyzer: Optional[str] = None,
+        use_proxy: Optional[Union[str, bool]] = None,
         timeout: Optional[float] = None,
         bulk_size: int = 500,
     ):
@@ -169,6 +230,11 @@ class ElasticsearchBackend:
         self.analyzer_setting = (
             analyzer or self.config.es_analyzer
         ).strip().lower()
+        self.use_proxy_setting = (
+            use_proxy
+            if use_proxy is not None
+            else self.config.es_use_proxy
+        )
         self.timeout = float(timeout or self.config.es_timeout)
         self.bulk_size = max(1, int(bulk_size))
         self.transport = transport or ElasticsearchTransport(
@@ -177,6 +243,7 @@ class ElasticsearchBackend:
             api_key=self.api_key,
             user=self.user,
             password=self.password,
+            use_proxy=self.use_proxy_setting,
         )
         self.books_index = self.prefix + "_books"
         self.nodes_index = self.prefix + "_nodes"

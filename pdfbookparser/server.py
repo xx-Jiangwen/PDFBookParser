@@ -1610,6 +1610,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--es-password")
     parser.add_argument("--es-index-prefix")
     parser.add_argument("--es-analyzer", choices=["auto", "ik", "cjk"])
+    parser.add_argument("--es-use-proxy", choices=["auto", "true", "false"])
     parser.add_argument("--es-timeout", type=float)
     parser.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
     args = parser.parse_args(argv)
@@ -1630,6 +1631,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "es_password": args.es_password,
             "es_index_prefix": args.es_index_prefix,
             "es_analyzer": args.es_analyzer,
+            "es_use_proxy": args.es_use_proxy,
             "es_timeout": args.es_timeout,
         },
     )

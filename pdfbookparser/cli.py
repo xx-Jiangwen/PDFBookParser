@@ -218,6 +218,10 @@ def build_retrieval_parser() -> argparse.ArgumentParser:
             "--es-analyzer",
             choices=["auto", "ik", "cjk"],
         )
+        command_parser.add_argument(
+            "--es-use-proxy",
+            choices=["auto", "true", "false"],
+        )
         command_parser.add_argument("--es-timeout", type=float)
     return parser
 
@@ -230,6 +234,7 @@ def _load_runtime_config(args: argparse.Namespace) -> Config:
         "es_password": getattr(args, "es_password", None),
         "es_index_prefix": getattr(args, "es_index_prefix", None),
         "es_analyzer": getattr(args, "es_analyzer", None),
+        "es_use_proxy": getattr(args, "es_use_proxy", None),
         "es_timeout": getattr(args, "es_timeout", None),
     }
     return Config.load(
@@ -460,6 +465,7 @@ def _run_retrieval_command(arguments: list) -> int:
                 "es_password",
                 "es_index_prefix",
                 "es_analyzer",
+                "es_use_proxy",
                 "es_timeout",
             ):
                 value = getattr(args, name)

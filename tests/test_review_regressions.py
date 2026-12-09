@@ -356,6 +356,9 @@ class RetryAndBreakerTests(unittest.TestCase):
         config.normalize()
         self.assertEqual(config.llm_stream, "auto")
         self.assertEqual(config.vlm_stream, "false")
+        proxy_config = Config(es_use_proxy="TRUE")
+        proxy_config.normalize()
+        self.assertEqual(proxy_config.es_use_proxy, "true")
 
     def test_cli_can_enable_vlm_for_one_run(self):
         from pdfbookparser.cli import _overrides, build_parser
