@@ -11,12 +11,21 @@ from io import BytesIO
 from unittest.mock import patch
 
 from pdfbookparser.backfill import build_content_sections
+from pdfbookparser.artifacts import render_backfill_md, render_toc_tree_md
 from pdfbookparser.config import Config
 from pdfbookparser.mineru import normalize_mineru
-from pdfbookparser.models import PAGE_TOC, PageTypeResult
+from pdfbookparser.models import (
+    PAGE_TOC,
+    Block,
+    ContentSection,
+    HeadingMatch,
+    PageTypeResult,
+    TocItem,
+    TocNode,
+)
 from pdfbookparser.page_classifier import fuse_toc_pages, heuristic_page_score
-from pdfbookparser.pipeline import parse_pdf_book
-from pdfbookparser.toc import parse_toc_text
+from pdfbookparser.pipeline import _refine_item_levels, parse_pdf_book
+from pdfbookparser.toc import _infer_level, numbering_level, parse_toc_text
 
 
 def _v2_fixture():
@@ -119,6 +128,8 @@ def _gap_fixture():
         {"type": "text", "text": "绪论正文", "page_idx": 2},
         {"type": "text", "text": "卷八十六", "page_idx": 3},
         {"type": "text", "text": "卷内正文", "page_idx": 3},
+        {"type": "text", "text": "补充标题", "page_idx": 3, "text_level": 1},
+        {"type": "text", "text": "补充正文", "page_idx": 3},
         {"type": "text", "text": "第二章 方法", "page_idx": 4, "text_level": 1},
         {"type": "text", "text": "方法正文", "page_idx": 4},
     ]
@@ -134,6 +145,49 @@ def _gap_fixture():
             if is_title:
                 content["level"] = block["text_level"]
             page_blocks.append({"type": "title" if is_title else "paragraph", "content": content})
+        pages.append(page_blocks)
+    return pages
+
+
+def _recurring_gap_fixture():
+    flat = [
+        {"type": "text", "text": "封面", "page_idx": 0, "text_level": 1},
+        {"type": "text", "text": "目录", "page_idx": 1, "text_level": 1},
+        {
+            "type": "text",
+            "text": "第一章 总论 . . . 3\n第二章 方法 . . . 5",
+            "page_idx": 1,
+        },
+        {"type": "text", "text": "第一章 总论", "page_idx": 2, "text_level": 1},
+        {"type": "text", "text": "总论正文", "page_idx": 2},
+        {"type": "text", "text": "问题", "page_idx": 2, "text_level": 2},
+        {"type": "text", "text": "问题一", "page_idx": 2},
+        {"type": "text", "text": "问题", "page_idx": 3, "text_level": 2},
+        {"type": "text", "text": "问题二", "page_idx": 3},
+        {"type": "text", "text": "补充小节", "page_idx": 3, "text_level": 1},
+        {"type": "text", "text": "补充正文", "page_idx": 3},
+        {"type": "text", "text": "问题", "page_idx": 4, "text_level": 2},
+        {"type": "text", "text": "问题三", "page_idx": 4},
+        {"type": "text", "text": "第二章 方法", "page_idx": 4, "text_level": 1},
+        {"type": "text", "text": "方法正文", "page_idx": 4},
+    ]
+    pages = []
+    for page_idx in range(5):
+        page_blocks = []
+        for block in flat:
+            if block["page_idx"] != page_idx:
+                continue
+            is_title = bool(block.get("text_level"))
+            content_key = "title_content" if is_title else "paragraph_content"
+            content = {content_key: [{"type": "text", "content": block["text"]}]}
+            if is_title:
+                content["level"] = block["text_level"]
+            page_blocks.append(
+                {
+                    "type": "title" if is_title else "paragraph",
+                    "content": content,
+                }
+            )
         pages.append(page_blocks)
     return pages
 
@@ -243,6 +297,84 @@ class TocTextTest(unittest.TestCase):
         self.assertEqual(items[0].page_no, 8)
         self.assertIsNone(items[0].page_idx)
 
+    def test_numbering_level_recognizes_supported_patterns(self):
+        self.assertEqual(numbering_level("第一章 运动的描述"), 1)
+        self.assertEqual(numbering_level("第二篇 总论"), 1)
+        self.assertEqual(numbering_level("第三部 力学"), 1)
+        self.assertEqual(numbering_level("卷三"), 1)
+        self.assertEqual(numbering_level("第二节 测量"), 2)
+        self.assertEqual(numbering_level("1.2.3 自由落体"), 3)
+        self.assertEqual(numbering_level("1. 质点 参考系"), 1)
+        self.assertEqual(numbering_level("1. 质点 参考系", True), 2)
+        self.assertEqual(numbering_level("2．时间 位移", True), 2)
+        self.assertEqual(numbering_level("3、位置变化", True), 2)
+        self.assertEqual(numbering_level("4 速度变化", True), 2)
+        self.assertEqual(numbering_level("一、绪论"), 1)
+        self.assertEqual(numbering_level("一、绪论", True), 2)
+        self.assertIsNone(numbering_level("荆轲"))
+        self.assertIsNone(numbering_level("2026 年度报告"))
+
+    def test_offline_inference_does_not_accumulate_short_title_depth(self):
+        self.assertEqual(_infer_level("荆轲", 2), 1)
+        self.assertEqual(
+            _infer_level(
+                "郭舍人",
+                2,
+                previous_non_numbered_level=2,
+                has_numbering=True,
+            ),
+            2,
+        )
+
+    def test_physical_fallback_levels_are_stable(self):
+        text = "\n".join(
+            [
+                "致同学们",
+                "序言 物理学",
+                "第一章 运动的描述",
+                "1. 质点 参考系",
+                "2. 时间 位移",
+                "第二章 匀变速直线运动",
+                "1. 实验",
+                "2. 自由落体运动",
+                "课题研究",
+                "学生实验",
+                "索引",
+            ]
+        )
+        items = parse_toc_text(text)
+        self.assertEqual(
+            [item.level for item in items],
+            [1, 1, 1, 2, 2, 1, 2, 2, 1, 1, 1],
+        )
+
+    def test_refine_only_relative_fallback_items(self):
+        section_levels = [1, 2, 1, 2, 2]
+        sections = [
+            ContentSection(
+                title="章节%d" % index,
+                level=level,
+                title_page_idx=index,
+                title_block=Block(index, 0, "title", "章节%d" % index, level),
+            )
+            for index, level in enumerate(section_levels)
+        ]
+        items = [
+            TocItem("第一章", 2, source="llm"),
+            TocItem("1. 小节", 1, source="llm"),
+            TocItem("孟尝君列传", 1, source="fallback"),
+            TocItem("荆轲", 1, source="fallback"),
+            TocItem("郭舍人", 1, source="fallback"),
+        ]
+        matches = [
+            HeadingMatch(index, index, 1.0, "strong")
+            for index in range(len(items))
+        ]
+        changes = _refine_item_levels(items, matches, sections)
+        self.assertEqual([item.level for item in items], [2, 1, 1, 2, 2])
+        self.assertEqual([change["title"] for change in changes], ["荆轲", "郭舍人"])
+        self.assertTrue(all(change["reason"] for change in changes))
+
 
 class MatchingTest(unittest.TestCase):
     def test_strong_and_weak_forward_only(self):
@@ -336,7 +468,7 @@ class CatalogGapFillTest(unittest.TestCase):
             )
         return document
 
-    def test_gap_fill_inserts_inferred_between_anchors(self):
+    def test_gap_fill_inserts_inferred_and_merges_volume_prefix(self):
         document = self._parse(gap_fill=True)
         matching = document["metadata"]["matching"]
         self.assertEqual(matching["catalog_count"], 2)
@@ -344,11 +476,15 @@ class CatalogGapFillTest(unittest.TestCase):
         self.assertEqual(matching["inferred_count"], 1)
         self.assertEqual(matching["total_catalog_count"], 3)
         self.assertEqual(matching["unmatched_content_count"], 1)  # 封面在目录页之前
-        self.assertEqual([item["title"] for item in document["inferred_sections"]], ["卷八十六"])
+        self.assertEqual([item["title"] for item in document["inferred_sections"]], ["补充标题"])
         inferred = document["inferred_sections"][0]
         self.assertEqual(inferred["source"], "inferred")
         self.assertEqual(inferred["insert_after"], "第一章 绪论")
         self.assertEqual(inferred["insert_before"], "第二章 方法")
+        self.assertEqual(inferred["level"], 2)
+        gap_fill = document["metadata"]["gap_fill"]
+        self.assertEqual(gap_fill["merged_prefix"][0]["title"], "卷八十六")
+        self.assertEqual(gap_fill["merged_prefix"][0]["merged_into"], "第二章 方法")
 
         nodes = []
 
@@ -359,26 +495,180 @@ class CatalogGapFillTest(unittest.TestCase):
 
         for child in document["children"]:
             walk(child)
-        inferred_node = next(node for node in nodes if node["title"] == "卷八十六")
+        inferred_node = next(node for node in nodes if node["title"] == "补充标题")
         self.assertEqual(inferred_node["metadata"]["source"], "inferred")
         self.assertEqual(inferred_node["metadata"]["match_kind"], "inferred")
-        self.assertEqual(inferred_node["content"][0]["text"], "卷内正文")
+        self.assertEqual(inferred_node["content"][0]["text"], "补充正文")
+        anchor = next(node for node in nodes if node["title"] == "第二章 方法")
+        self.assertEqual(anchor["metadata"]["title_prefix"], "卷八十六")
+        self.assertEqual(
+            [block["text"] for block in anchor["content"][:2]],
+            ["卷八十六", "卷内正文"],
+        )
         self.assertEqual(sum(1 for node in nodes if node["metadata"].get("source") != "inferred"), 2)
         record = next(
-            item for item in document["section_map"] if item["title"] == "卷八十六"
+            item for item in document["section_map"] if item["title"] == "补充标题"
         )
         self.assertTrue(record["matched"])
         self.assertTrue(record["inferred"])
         self.assertEqual(record["match_source"], "inferred")
+        prefix_record = next(
+            item for item in document["section_map"] if item["title"] == "卷八十六"
+        )
+        self.assertEqual(prefix_record["match_source"], "merged_prefix")
+        self.assertEqual(prefix_record["merged_into"], "第二章 方法")
 
     def test_gap_fill_can_be_disabled(self):
         document = self._parse(gap_fill=False)
         matching = document["metadata"]["matching"]
         self.assertEqual(matching["inferred_count"], 0)
         self.assertEqual(matching["total_catalog_count"], 2)
-        self.assertEqual(matching["unmatched_content_count"], 2)  # 封面 + 卷八十六
+        self.assertEqual(matching["unmatched_content_count"], 3)
         self.assertEqual(document["inferred_sections"], [])
         self.assertIn("卷八十六", [item["title"] for item in document["unmatched_sections"]])
+
+    def test_recurring_sections_merge_without_losing_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = os.path.join(tmp, "content_list.json")
+            with open(input_path, "w", encoding="utf-8") as fh:
+                json.dump(_recurring_gap_fixture(), fh, ensure_ascii=False)
+            document = parse_pdf_book(
+                Config(
+                    input_path=input_path,
+                    output_path=os.path.join(tmp, "out.json"),
+                    offline=True,
+                    gap_fill_recurring_min=3,
+                )
+            )
+
+        gap_fill = document["metadata"]["gap_fill"]
+        self.assertEqual([item["title"] for item in gap_fill["inserted"]], ["补充小节"])
+        self.assertEqual(gap_fill["recurring_titles"], {"问题": 3})
+        self.assertEqual(len(gap_fill["merged_recurring"]), 3)
+        self.assertEqual(len(gap_fill["merged_prefix"]), 0)
+        self.assertFalse(
+            any(item["level"] == 1 for item in gap_fill["inserted"])
+        )
+        recurring_records = [
+            item
+            for item in document["section_map"]
+            if item["title"] == "问题"
+        ]
+        self.assertEqual(len(recurring_records), 3)
+        self.assertEqual(
+            [item["merged_into"] for item in recurring_records],
+            ["第一章 总论", "第一章 总论", "补充小节"],
+        )
+        self.assertTrue(
+            all(
+                item["match_source"] == "merged_into_previous"
+                for item in recurring_records
+            )
+        )
+
+        content_blocks = list(document["front_matter"])
+        stack = list(document["children"])
+        while stack:
+            node = stack.pop()
+            content_blocks.extend(node["content"])
+            stack.extend(node["children"])
+        for section in document["unmatched_sections"]:
+            content_blocks.extend(section["content"])
+
+        expected = 6 + 3
+        self.assertEqual(len(content_blocks), expected)
+        texts = {block["text"] for block in content_blocks}
+        self.assertTrue(
+            {"总论正文", "问题一", "问题二", "补充正文", "问题三", "方法正文"}
+            .issubset(texts)
+        )
+
+    def test_inserted_level_is_constrained_relative_to_catalog(self):
+        from pdfbookparser.backfill import _insertion_level
+
+        previous = TocNode("第一章", 1)
+        unnumbered = ContentSection(
+            "补充小节",
+            1,
+            3,
+            Block(3, 0, "title", "补充小节", 1),
+        )
+        numbered_chapter = ContentSection(
+            "第五章 新章",
+            2,
+            4,
+            Block(4, 0, "title", "第五章 新章", 2),
+        )
+        numbered_section = ContentSection(
+            "1. 子节",
+            1,
+            5,
+            Block(5, 0, "title", "1. 子节", 1),
+        )
+        self.assertEqual(_insertion_level(unnumbered, previous), 2)
+        self.assertEqual(_insertion_level(numbered_chapter, previous), 1)
+        self.assertEqual(_insertion_level(numbered_section, previous), 2)
+
+
+class ArtifactRenderingTest(unittest.TestCase):
+    def test_tree_and_backfill_show_prefix_reason_and_merged_fields(self):
+        root = TocNode(
+            title="根",
+            level=0,
+            children=[
+                TocNode(
+                    title="孟尝君列传 第十五",
+                    level=1,
+                    metadata={
+                        "source": "llm",
+                        "title_prefix": "卷七十五",
+                    },
+                )
+            ],
+        )
+        tree_markdown = render_toc_tree_md(root)
+        self.assertIn("[卷七十五] 孟尝君列传 第十五", tree_markdown)
+
+        backfill_markdown = render_backfill_md(
+            [
+                {
+                    "title": "荆轲",
+                    "old_level": 1,
+                    "new_level": 2,
+                    "reason": "正文更深",
+                }
+            ],
+            {
+                "inserted": [
+                    {
+                        "title": "补充小节",
+                        "level": 2,
+                        "catalog_parent": "第一章",
+                        "page_start": 3,
+                        "page_end": 3,
+                    }
+                ],
+                "merged_recurring": [
+                    {
+                        "title": "问题",
+                        "merged_into": "第一章",
+                        "page_start": 3,
+                    }
+                ],
+                "merged_prefix": [
+                    {
+                        "title": "卷七十五",
+                        "merged_into": "孟尝君列传 第十五",
+                        "page_start": 5,
+                    }
+                ],
+                "recurring_titles": {"问题": 3},
+            },
+        )
+        self.assertIn("荆轲：L1 → L2；正文更深", backfill_markdown)
+        self.assertIn("并入「第一章」", backfill_markdown)
+        self.assertIn("孟尝君列传 第十五」的 title_prefix", backfill_markdown)
+        self.assertIn("问题：3 次", backfill_markdown)
 
 
 class EmbeddingBatchTest(unittest.TestCase):

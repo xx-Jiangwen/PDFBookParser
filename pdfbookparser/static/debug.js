@@ -324,9 +324,12 @@
         const item = append(parent, "li", "");
         const inferred = child.source === "inferred";
         const changed = changes.get(normalize(child.title));
+        const displayTitle = child.title_prefix
+          ? "[" + child.title_prefix + "] " + child.title
+          : child.title;
         const details = append(item, "details", "");
         const summary = append(details, "summary", "toc-node" + (inferred ? " inferred" : "") + (changed ? " level-changed" : ""));
-        append(summary, "span", "", "[L" + child.level + "] " + child.title + " · 印刷页 " + (child.page_no == null ? "—" : child.page_no) + " ");
+        append(summary, "span", "", "[L" + child.level + "] " + displayTitle + " · 印刷页 " + (child.page_no == null ? "—" : child.page_no) + " ");
         append(summary, "span", "badge" + (inferred ? " inferred" : ""), inferred ? "补目" : (child.source || "来源未知"));
         if (changed) append(summary, "span", "badge changed", "L" + changed.old_level + " → L" + changed.new_level);
         if (child.pdf_page != null) {
@@ -394,16 +397,44 @@
     const data = get(state.current, "05_backfill.json");
     if (noData(view, "05_backfill.json")) return;
     append(view, "h2", "", "层级修正");
-    (data.level_refinements || []).forEach((item) => append(view, "p", "", item.title + "：L" + item.old_level + " → L" + item.new_level));
+    (data.level_refinements || []).forEach((item) => append(
+      view,
+      "p",
+      "",
+      item.title + "：L" + item.old_level + " → L" + item.new_level + " · " + (item.reason || "未记录原因")
+    ));
     if (!(data.level_refinements || []).length) append(view, "p", "empty", "无层级修正");
     append(view, "h2", "", "补目插入");
-    const inserted = data.gap_fill && data.gap_fill.items || [];
+    const gapFill = data.gap_fill || {};
+    const inserted = gapFill.inserted || gapFill.items || [];
     inserted.forEach((item) => {
       const parent = item.catalog_parent ? "插入到「" + item.catalog_parent + "」之下" : "插入到根节点";
       const after = item.insert_after ? "，位于「" + item.insert_after + "」之后" : "";
       const range = item.page_start_pdf_page != null ? "PDF 第 " + item.page_start_pdf_page + "–" + item.page_end_pdf_page + " 页" : "PDF 页未知";
-      append(view, "p", "", item.title + " · " + parent + after + " · " + range);
+      append(view, "p", "", item.title + " · L" + item.level + " · " + parent + after + " · " + range);
     });
+    if (!inserted.length) append(view, "p", "empty", "无补目");
+    append(view, "h2", "", "并入上一节点的栏目");
+    (gapFill.merged_recurring || []).forEach((item) => append(
+      view,
+      "p",
+      "",
+      item.title + " → 并入「" + item.merged_into + "」 · PDF 第 " + item.page_start_pdf_page + " 页"
+    ));
+    if (!(gapFill.merged_recurring || []).length) append(view, "p", "empty", "无栏目并入");
+    append(view, "h2", "", "卷号前缀合并");
+    (gapFill.merged_prefix || []).forEach((item) => append(
+      view,
+      "p",
+      "",
+      item.title + " → 「" + item.merged_into + "」的 title_prefix · PDF 第 " + item.page_start_pdf_page + " 页"
+    ));
+    if (!(gapFill.merged_prefix || []).length) append(view, "p", "empty", "无卷号前缀合并");
+    append(view, "h2", "", "重复栏目统计");
+    Object.entries(gapFill.recurring_titles || {}).forEach(([title, count]) => {
+      append(view, "p", "", title + "：" + count + " 次");
+    });
+    if (!Object.keys(gapFill.recurring_titles || {}).length) append(view, "p", "empty", "无重复栏目");
   }
 
   function renderCalls(view) {

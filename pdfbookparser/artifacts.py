@@ -59,6 +59,7 @@ def _minimal_tree(node: Any) -> Dict[str, Any]:
         "page_idx": page_idx,
         "pdf_page": page_idx + 1 if page_idx is not None else None,
         "source": metadata.get("source"),
+        "title_prefix": metadata.get("title_prefix"),
         "children": [_minimal_tree(child) for child in node.children],
     }
 
@@ -141,8 +142,10 @@ def render_toc_tree_md(root: Any) -> str:
         if node.level > 0:
             metadata = node.metadata or {}
             page_no = metadata.get("toc_page_no")
+            prefix = metadata.get("title_prefix")
+            display_title = "[%s] %s" % (prefix, node.title) if prefix else node.title
             lines.append("%s- [L%d] %s（印刷页码：%s；来源：%s）" % (
-                "  " * (depth - 1), node.level, node.title,
+                "  " * (depth - 1), node.level, display_title,
                 page_no if page_no is not None else "—", metadata.get("source", "unknown")))
         for child in node.children:
             walk(child, depth + (1 if node.level > 0 else 0))
@@ -190,14 +193,24 @@ def render_matching_md(
 
 
 def render_backfill_md(refinements: Sequence[Dict[str, Any]], gap_meta: Dict[str, Any]) -> str:
+    def page_label(page_idx: Any) -> str:
+        if not isinstance(page_idx, int):
+            return "PDF 页未知"
+        return "PDF 第 %d 页" % (page_idx + 1)
+
     lines = ["# 层级修正", ""]
     change_lines = [
-        "- %s：%s → %s" % (change["title"], change["old_level"], change["new_level"])
+        "- %s：L%s → L%s；%s" % (
+            change["title"],
+            change["old_level"],
+            change["new_level"],
+            change.get("reason", "未记录原因"),
+        )
         for change in refinements
     ]
     lines.extend(change_lines or ["- 无层级修正"])
     lines.extend(["", "# 补目插入", ""])
-    inserted = gap_meta.get("items", [])
+    inserted = gap_meta.get("inserted", gap_meta.get("items", []))
     if not inserted:
         lines.append("- 无补目")
     for item in inserted:
@@ -213,7 +226,47 @@ def render_backfill_md(refinements: Sequence[Dict[str, Any]], gap_meta: Dict[str
             page_range = "PDF 第 %d–%d 页" % (start_page + 1, end_page + 1)
         else:
             page_range = "PDF 页未知"
-        lines.append("- %s：%s（%s）" % (item["title"], location, page_range))
+        lines.append(
+            "- %s：L%s，%s（%s）" % (
+                item["title"],
+                item.get("level"),
+                location,
+                page_range,
+            )
+        )
+
+    lines.extend(["", "# 并入上一节点的栏目", ""])
+    merged_recurring = gap_meta.get("merged_recurring", [])
+    if not merged_recurring:
+        lines.append("- 无栏目并入")
+    for item in merged_recurring:
+        lines.append(
+            "- %s → 并入「%s」（%s）" % (
+                item.get("title"),
+                item.get("merged_into"),
+                page_label(item.get("page_start")),
+            )
+        )
+
+    lines.extend(["", "# 卷号前缀合并", ""])
+    merged_prefix = gap_meta.get("merged_prefix", [])
+    if not merged_prefix:
+        lines.append("- 无卷号前缀合并")
+    for item in merged_prefix:
+        lines.append(
+            "- %s → 「%s」的 title_prefix（%s）" % (
+                item.get("title"),
+                item.get("merged_into"),
+                page_label(item.get("page_start")),
+            )
+        )
+
+    lines.extend(["", "# 重复栏目统计", ""])
+    recurring_titles = gap_meta.get("recurring_titles", {})
+    if not recurring_titles:
+        lines.append("- 无重复栏目")
+    for title, count in recurring_titles.items():
+        lines.append("- %s：%s 次" % (title, count))
     return "\n".join(lines) + "\n"
 
 
@@ -316,8 +369,7 @@ def write_run_artifacts(
     writer.write_text("04_matching.md", render_matching_md(items, match_records, match_stats, sections))
 
     gap_fill_json = dict(gap_meta)
-    gap_items = []
-    for item in gap_meta.get("items", []):
+    def add_pdf_pages(item: Dict[str, Any]) -> Dict[str, Any]:
         copied = dict(item)
         copied["page_start_idx"] = item.get("page_start")
         copied["page_end_idx"] = item.get("page_end")
@@ -327,8 +379,24 @@ def write_run_artifacts(
         copied["page_end_pdf_page"] = (
             item["page_end"] + 1 if item.get("page_end") is not None else None
         )
-        gap_items.append(copied)
-    gap_fill_json["items"] = gap_items
+        return copied
+
+    gap_fill_json["items"] = [
+        add_pdf_pages(item)
+        for item in gap_meta.get("items", [])
+    ]
+    gap_fill_json["inserted"] = [
+        add_pdf_pages(item)
+        for item in gap_meta.get("inserted", gap_meta.get("items", []))
+    ]
+    gap_fill_json["merged_recurring"] = [
+        add_pdf_pages(item)
+        for item in gap_meta.get("merged_recurring", [])
+    ]
+    gap_fill_json["merged_prefix"] = [
+        add_pdf_pages(item)
+        for item in gap_meta.get("merged_prefix", [])
+    ]
 
     page_ranges = backfill_meta.get("title_page_ranges") or {}
     page_ranges_pdf = {
