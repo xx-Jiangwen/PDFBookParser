@@ -20,9 +20,15 @@ class SearchOptions:
 
     title_boost: float = 2.0
     body_weight: float = 1.0
-    section_weight: float = 1.0
+    section_weight: float = 0.0
     rrf_k: int = RRF_K
     max_per_node: int = 2
+    bm25_variant: str = "combined"
+    section_mode: str = "rank"
+    section_scope: str = "ancestor_best"
+    ancestor_decay: float = 1.0
+    section_confidence: float = 0.0
+    section_top_k: int = 0
 
 
 def _get_backend(
@@ -134,6 +140,61 @@ def _best_ancestor_rank(
     return best
 
 
+def _best_parent_rank(
+    node_id: str,
+    nodes: Mapping[str, Mapping[str, Any]],
+    node_ranks: Mapping[str, int],
+) -> Optional[int]:
+    best: Optional[int] = None
+    node = nodes.get(node_id)
+    current = node.get("parent_id") if node is not None else None
+    seen = set()
+    while current and current not in seen:
+        seen.add(current)
+        rank = node_ranks.get(current)
+        if rank is not None:
+            best = rank if best is None else min(best, rank)
+        parent = nodes.get(current)
+        current = parent.get("parent_id") if parent is not None else None
+    return best
+
+
+def _evidence_node_ranks(
+    bm25_ranks: Mapping[str, int],
+    vector_ranks: Mapping[str, int],
+    chunks: Mapping[str, Mapping[str, Any]],
+    *,
+    rrf_k: int,
+    aggregate: str,
+) -> List[str]:
+    scores: Dict[str, List[float]] = {}
+    for chunk_id in set(bm25_ranks) | set(vector_ranks):
+        chunk = chunks.get(chunk_id)
+        if chunk is None:
+            continue
+        score = 0.0
+        if chunk_id in bm25_ranks:
+            score += 1.0 / (rrf_k + bm25_ranks[chunk_id])
+        if chunk_id in vector_ranks:
+            score += 1.0 / (rrf_k + vector_ranks[chunk_id])
+        scores.setdefault(chunk["node_id"], []).append(score)
+    node_scores = {}
+    for node_id, values in scores.items():
+        ordered = sorted(values, reverse=True)
+        node_scores[node_id] = (
+            ordered[0]
+            if aggregate == "best"
+            else sum(ordered[:2])
+        )
+    return [
+        node_id
+        for node_id, _score in sorted(
+            node_scores.items(),
+            key=lambda item: (-item[1], item[0]),
+        )
+    ]
+
+
 def _rank_map(hits: Sequence[RecallHit]) -> Dict[str, int]:
     return {
         hit.item_id: rank
@@ -180,6 +241,7 @@ def _filters(
         "title_weight": title_weight,
         "body_weight": body_weight,
         "lead_weight": body_weight,
+        "bm25_variant": "combined",
     }
 
 
@@ -219,6 +281,9 @@ def search(
     store, owned = _get_backend(db, backend)
     try:
         response = _empty_response(query, mode, started)
+        schema_warnings = getattr(store, "schema_warnings", None)
+        if callable(schema_warnings):
+            response["warnings"].extend(schema_warnings())
         query_tokens = tokenize(query)
         if not query_tokens:
             response["warnings"].append("查询没有可用检索词")
@@ -226,9 +291,10 @@ def search(
         effective = options or SearchOptions(
             title_boost=title_weight,
             body_weight=body_weight,
-            section_weight=1.0,
+            section_weight=0.0,
             rrf_k=RRF_K,
             max_per_node=max_per_node,
+            bm25_variant="combined",
         )
         model = str(
             getattr(getattr(gateway, "config", None), "embedding_model", "") or ""
@@ -242,6 +308,7 @@ def search(
             title_weight=effective.title_boost,
             body_weight=effective.body_weight,
         )
+        filters["bm25_variant"] = effective.bm25_variant
         query_input = QueryInput(text=query, tokens=tuple(query_tokens))
         has_vectors = bool(model) and store.has_vectors(model, book_ids)
         query_vector: Optional[List[float]] = None
@@ -276,24 +343,22 @@ def search(
         bm25_hits: List[RecallHit] = []
         vector_hits: List[RecallHit] = []
         node_hits: List[RecallHit] = []
+        use_node_hits = (
+            effective.section_weight > 0
+            and effective.section_mode in {"rank", "confidence"}
+        )
         if effective_mode != "vector":
             bm25_hits = store.bm25_chunks(query_input, filters, size)
         if effective_mode in {"vector", "hybrid", "hybrid_hier"} and query_vector:
             vector_hits = store.vector_chunks(query_vector, filters, size)
-        if (
-            effective_mode in {"hybrid_hier", "bm25_hier"}
-            and effective.section_weight > 0
-        ):
+        if effective_mode in {"hybrid_hier", "bm25_hier"} and use_node_hits:
             node_hits = store.bm25_nodes(query_input, filters, size)
 
         bm25_ranks = _rank_map(bm25_hits)
         vector_ranks = _rank_map(vector_hits)
         node_ranks = _rank_map(node_hits)
         candidate_ids = set(bm25_ranks) | set(vector_ranks)
-        if (
-            effective_mode in {"hybrid_hier", "bm25_hier"}
-            and effective.section_weight > 0
-        ):
+        if effective_mode in {"hybrid_hier", "bm25_hier"} and use_node_hits:
             for node_id in list(node_ranks)[:50]:
                 subtree_chunks = store.get_section_chunks(
                     node_id,
@@ -313,6 +378,43 @@ def search(
         book_map = store.get_books(
             list({chunk["book_id"] for chunk in chunk_map.values()})
         )
+        confidence_ok = True
+        if (
+            effective.section_mode == "confidence"
+            and len(node_hits) > 1
+            and float(node_hits[1].score or 0.0) > 0
+        ):
+            confidence_ok = (
+                float(node_hits[0].score or 0.0)
+                / float(node_hits[1].score)
+                >= effective.section_confidence
+            )
+        evidence_ranks: Dict[str, int] = {}
+        evidence_top_nodes = set()
+        if effective.section_mode in {
+            "evidence_best",
+            "evidence_top2",
+            "evidence_topk",
+        }:
+            evidence_nodes = _evidence_node_ranks(
+                bm25_ranks,
+                vector_ranks,
+                chunk_map,
+                rrf_k=effective.rrf_k,
+                aggregate=(
+                    "best"
+                    if effective.section_mode == "evidence_best"
+                    else "top2"
+                ),
+            )
+            evidence_ranks = {
+                node_id: rank
+                for rank, node_id in enumerate(evidence_nodes, 1)
+            }
+            if effective.section_mode == "evidence_topk":
+                evidence_top_nodes = set(
+                    evidence_nodes[: max(1, effective.section_top_k)]
+                )
         scored: List[Dict[str, Any]] = []
         bm25_scores = {hit.item_id: hit.score for hit in bm25_hits}
         vector_scores = {hit.item_id: hit.score for hit in vector_hits}
@@ -326,23 +428,62 @@ def search(
                 ranks["bm25"] = bm25_ranks[chunk_id]
             if chunk_id in vector_ranks:
                 ranks["vector"] = vector_ranks[chunk_id]
-            section_rank = (
-                _best_ancestor_rank(chunk["node_id"], all_nodes, node_ranks)
-                if node_ranks
-                else None
-            )
+            section_rank = None
+            if node_ranks and confidence_ok:
+                if effective.section_scope == "self":
+                    section_rank = node_ranks.get(chunk["node_id"])
+                elif effective.section_scope != "ancestor_decay":
+                    section_rank = _best_ancestor_rank(
+                        chunk["node_id"],
+                        all_nodes,
+                        node_ranks,
+                    )
+                else:
+                    section_rank = node_ranks.get(chunk["node_id"])
+            if effective.section_mode in {
+                "evidence_best",
+                "evidence_top2",
+                "evidence_topk",
+            }:
+                section_rank = evidence_ranks.get(chunk["node_id"])
             if section_rank is not None:
                 ranks["section"] = section_rank
+            parent_rank = None
+            if (
+                node_ranks
+                and confidence_ok
+                and effective.section_scope == "ancestor_decay"
+            ):
+                parent_rank = _best_parent_rank(
+                    chunk["node_id"],
+                    all_nodes,
+                    node_ranks,
+                )
+                if parent_rank is not None:
+                    ranks["section_parent"] = parent_rank
             if effective_mode == "bm25":
                 score = bm25_scores.get(chunk_id, 0.0)
             elif effective_mode == "vector":
                 score = vector_scores.get(chunk_id, 0.0)
             else:
                 score = sum(
-                    (effective.section_weight if signal == "section" else 1.0)
+                    (
+                        effective.section_weight
+                        if signal == "section"
+                        else (
+                            effective.section_weight * effective.ancestor_decay
+                            if signal == "section_parent"
+                            else 1.0
+                        )
+                    )
                     / (effective.rrf_k + rank)
                     for signal, rank in ranks.items()
                 )
+                if (
+                    effective.section_mode == "evidence_topk"
+                    and chunk["node_id"] in evidence_top_nodes
+                ):
+                    score += 10.0 + effective.section_weight
             if not ranks and effective_mode not in {"hybrid_hier", "bm25_hier"}:
                 continue
             scored.append(

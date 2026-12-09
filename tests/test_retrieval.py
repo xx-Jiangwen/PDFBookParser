@@ -197,6 +197,7 @@ class IndexAndSearchTest(unittest.TestCase):
             mode="hybrid_hier",
             top_k=5,
             gateway=query_gateway,
+            options=SearchOptions(section_weight=1.0),
         )
         self.assertIn("bm25", hybrid["hits"][0]["match"]["ranks"])
         self.assertNotEqual(
@@ -242,10 +243,80 @@ class IndexAndSearchTest(unittest.TestCase):
             gateway=gateway,
             options=SearchOptions(section_weight=0),
         )
+        default = search(
+            self.db,
+            "牛顿定律",
+            mode="hybrid_hier",
+            top_k=5,
+            gateway=gateway,
+        )
         self.assertEqual(
             [hit["chunk"]["chunk_id"] for hit in hybrid["hits"]],
             [hit["chunk"]["chunk_id"] for hit in disabled["hits"]],
         )
+        self.assertEqual(
+            [hit["chunk"]["chunk_id"] for hit in hybrid["hits"]],
+            [hit["chunk"]["chunk_id"] for hit in default["hits"]],
+        )
+
+    def test_hierarchy_redesign_options(self):
+        gateway = FakeEmbeddingGateway()
+        hybrid = search(
+            self.db,
+            "牛顿",
+            mode="hybrid",
+            top_k=5,
+            gateway=gateway,
+        )
+        confidence = search(
+            self.db,
+            "牛顿",
+            mode="hybrid_hier",
+            top_k=5,
+            gateway=gateway,
+            options=SearchOptions(
+                section_mode="confidence",
+                section_confidence=999.0,
+            ),
+        )
+        self.assertEqual(
+            [hit["chunk"]["chunk_id"] for hit in hybrid["hits"]],
+            [hit["chunk"]["chunk_id"] for hit in confidence["hits"]],
+        )
+        evidence = search(
+            self.db,
+            "牛顿",
+            mode="hybrid_hier",
+            top_k=5,
+            gateway=gateway,
+            options=SearchOptions(section_mode="evidence_top2"),
+        )
+        self.assertTrue(
+            any("section" in hit["match"]["ranks"] for hit in evidence["hits"])
+        )
+        staged = search(
+            self.db,
+            "牛顿",
+            mode="hybrid_hier",
+            top_k=5,
+            gateway=gateway,
+            options=SearchOptions(
+                section_mode="evidence_topk",
+                section_top_k=3,
+            ),
+        )
+        self.assertTrue(
+            any("section" in hit["match"]["ranks"] for hit in staged["hits"])
+        )
+        self_scope = search(
+            self.db,
+            "牛顿",
+            mode="hybrid_hier",
+            top_k=5,
+            gateway=gateway,
+            options=SearchOptions(section_scope="self"),
+        )
+        self.assertTrue(self_scope["hits"])
 
     def test_filters_scope_diversity_expand_and_truncation(self):
         narrowed = search(
