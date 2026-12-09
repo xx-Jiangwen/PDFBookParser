@@ -49,6 +49,44 @@ def _prf(matched: int, predicted: int, expected: int) -> Dict[str, Any]:
     }
 
 
+def _section_fill_metrics(
+    matched: int,
+    predicted: int,
+    expected: int,
+    declared: bool,
+) -> Dict[str, Any]:
+    if not declared:
+        return {
+            "enabled": False,
+            "declared": False,
+            "matched": 0,
+            "predicted": predicted,
+            "expected": expected,
+            "precision": None,
+            "recall": None,
+            "f1": None,
+            "extra_nodes": None,
+        }
+    precision = None if predicted == 0 else round(matched / float(predicted), 4)
+    recall = None if expected == 0 else round(matched / float(expected), 4)
+    f1 = (
+        round(2 * precision * recall / (precision + recall), 4)
+        if precision is not None and recall is not None and precision + recall > 0
+        else None
+    )
+    return {
+        "enabled": True,
+        "declared": True,
+        "matched": matched,
+        "predicted": predicted,
+        "expected": expected,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "extra_nodes": predicted - matched,
+    }
+
+
 def align_sequences(
     left: Sequence[Any],
     right: Sequence[Any],
@@ -103,6 +141,7 @@ def validate_gold(gold: Dict[str, Any]) -> Dict[str, Any]:
     entries = gold.get("entries")
     if not isinstance(entries, list):
         raise ValueError("金标 entries 必须是数组")
+    sections_declared = "sections" in gold
     sections = gold.get("sections", [])
     if not isinstance(sections, list):
         raise ValueError("金标 sections 必须是数组")
@@ -170,6 +209,7 @@ def validate_gold(gold: Dict[str, Any]) -> Dict[str, Any]:
         ),
         "entries": normalized_entries,
         "sections": normalized_sections,
+        "sections_declared": sections_declared,
     }
 
 
@@ -510,7 +550,7 @@ def evaluate_run(gold: Dict[str, Any], run: Dict[str, Any]) -> Dict[str, Any]:
     expected_pages = set(gold["toc_pdf_pages"])
 
     section_pairs: List[Tuple[int, int]] = []
-    if gold["sections"]:
+    if gold["sections_declared"]:
         section_pairs = align_sequences(
             gold["sections"],
             predicted_sections,
@@ -605,25 +645,12 @@ def evaluate_run(gold: Dict[str, Any], run: Dict[str, Any]) -> Dict[str, Any]:
                 4,
             ),
         },
-        "section_fill": {
-            "enabled": bool(gold["sections"]),
-            **(
-                _prf(
-                    len(section_pairs),
-                    len(predicted_sections),
-                    len(gold["sections"]),
-                )
-                if gold["sections"]
-                else {
-                    "matched": 0,
-                    "predicted": len(predicted_sections),
-                    "expected": 0,
-                    "precision": None,
-                    "recall": None,
-                    "f1": None,
-                }
-            ),
-        },
+        "section_fill": _section_fill_metrics(
+            len(section_pairs),
+            len(predicted_sections),
+            len(gold["sections"]),
+            gold["sections_declared"],
+        ),
         "structure": {
             "violations": len(violations),
             "depth_level": sum(
@@ -664,7 +691,7 @@ def evaluate_run(gold: Dict[str, Any], run: Dict[str, Any]) -> Dict[str, Any]:
                 section
                 for index, section in enumerate(predicted_sections)
                 if index not in section_pred_used
-            ],
+            ] if gold["sections_declared"] else [],
         },
     }
 
@@ -690,6 +717,7 @@ def evaluate_runs(
             "book_id": gold["book_id"],
             "reviewed": gold["reviewed"],
             "reviewer_notes": gold["reviewer_notes"],
+            "sections_declared": gold["sections_declared"],
         },
         "draft_based": not gold["reviewed"],
         "notes": [
@@ -735,6 +763,7 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
     row("锚定 ±1", [run["anchor_accuracy"]["within_one_accuracy"] for run in runs])
     row("补目 P", [run["section_fill"]["precision"] for run in runs])
     row("补目 R", [run["section_fill"]["recall"] for run in runs])
+    row("多补节点数", [run["section_fill"]["extra_nodes"] for run in runs])
     row("结构违反", [run["structure"]["violations"] for run in runs])
     row("LLM 调用", [run["cost"]["llm_calls"] for run in runs])
     row("VLM 调用", [run["cost"]["vlm_calls"] for run in runs])
@@ -802,7 +831,9 @@ def render_report_markdown(report: Dict[str, Any]) -> str:
                 lines.append("- 无")
         lines.extend(["", "### 补目未对齐", ""])
         sections = errors["missing_sections"] + errors["extra_sections"]
-        if sections:
+        if not run["section_fill"]["declared"]:
+            lines.append("- 不评估（金标未声明 sections）")
+        elif sections:
             for item in sections:
                 lines.append(
                     "- %s（PDF 页 %s）" % (

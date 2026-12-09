@@ -124,6 +124,61 @@ class EvaluationMetricsTest(unittest.TestCase):
             self.assertEqual(cost["total_tokens"], 123)
             self.assertEqual(cost["elapsed_seconds"], 9.5)
 
+    def test_sections_field_absent_skips_fill_evaluation(self):
+        raw_gold = json.loads(
+            (_FIXTURES / "gold.json").read_text(encoding="utf-8")
+        )
+        raw_gold.pop("sections")
+        report = evaluate_runs(
+            raw_gold,
+            [str(_FIXTURES / "result.json")],
+            allow_draft=True,
+        )
+        section_fill = report["runs"][0]["section_fill"]
+        self.assertFalse(report["gold"]["sections_declared"])
+        self.assertFalse(section_fill["enabled"])
+        self.assertIsNone(section_fill["precision"])
+        self.assertIsNone(section_fill["recall"])
+        self.assertIsNone(section_fill["extra_nodes"])
+        self.assertEqual(report["runs"][0]["errors"]["extra_sections"], [])
+
+    def test_declared_empty_sections_penalize_all_inferred_nodes(self):
+        raw_gold = json.loads(
+            (_FIXTURES / "gold.json").read_text(encoding="utf-8")
+        )
+        raw_gold["sections"] = []
+        report = evaluate_runs(
+            raw_gold,
+            [str(_FIXTURES / "result.json")],
+            allow_draft=True,
+        )
+        run = report["runs"][0]
+        self.assertTrue(report["gold"]["sections_declared"])
+        self.assertEqual(run["section_fill"]["precision"], 0.0)
+        self.assertIsNone(run["section_fill"]["recall"])
+        self.assertEqual(run["section_fill"]["extra_nodes"], 2)
+        self.assertEqual(
+            [item["title"] for item in run["errors"]["extra_sections"]],
+            ["补充小节", "误抽小节"],
+        )
+
+    def test_declared_empty_sections_without_predictions_stays_undefined(self):
+        raw_gold = json.loads(
+            (_FIXTURES / "gold.json").read_text(encoding="utf-8")
+        )
+        raw_gold["sections"] = []
+        report = evaluate_runs(
+            raw_gold,
+            [str(_FIXTURES / "result_mismatch.json")],
+            allow_draft=True,
+        )
+        section_fill = report["runs"][0]["section_fill"]
+        self.assertTrue(section_fill["enabled"])
+        self.assertIsNone(section_fill["precision"])
+        self.assertIsNone(section_fill["recall"])
+        self.assertEqual(section_fill["extra_nodes"], 0)
+        self.assertEqual(report["runs"][0]["errors"]["extra_sections"], [])
+
 
 class EvaluationDraftTest(unittest.TestCase):
     def test_draft_and_review_markdown(self):
@@ -135,6 +190,7 @@ class EvaluationDraftTest(unittest.TestCase):
                 str(output),
             )
             self.assertFalse(gold["reviewed"])
+            self.assertTrue(gold["sections_declared"])
             self.assertEqual(len(gold["entries"]), 4)
             self.assertEqual(len(gold["sections"]), 0)
             self.assertEqual(gold["toc_pdf_pages"], [3])
@@ -157,6 +213,7 @@ class EvaluationDraftTest(unittest.TestCase):
         self.assertIn("（基于未审核草稿）", markdown)
         self.assertIn("## 对比总表", markdown)
         self.assertIn("| 目录条目 F1 | 0.8571 | 0.8571 |", markdown)
+        self.assertIn("| 多补节点数 | 1 | 0 |", markdown)
         self.assertIn("online-vlm 自身接近满分", markdown)
 
 
