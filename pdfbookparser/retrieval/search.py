@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .backend import QueryInput, RecallHit, RetrievalBackend, create_backend
@@ -11,6 +12,17 @@ from .tokenizer import tokenize, unique_query_terms
 
 RRF_K = 60
 MODES = {"bm25", "vector", "hybrid", "hybrid_hier"}
+
+
+@dataclass(frozen=True)
+class SearchOptions:
+    """Optional ablation knobs with values matching current defaults."""
+
+    title_boost: float = 2.0
+    body_weight: float = 1.0
+    section_weight: float = 1.0
+    rrf_k: int = RRF_K
+    max_per_node: int = 2
 
 
 def _get_backend(
@@ -190,6 +202,7 @@ def search(
     body_weight: float = 1.0,
     max_per_node: int = 2,
     backend: Optional[RetrievalBackend] = None,
+    options: Optional[SearchOptions] = None,
 ) -> Dict[str, Any]:
     """Search through a backend and perform all fusion client-side."""
     started = time.monotonic()
@@ -210,6 +223,13 @@ def search(
         if not query_tokens:
             response["warnings"].append("查询没有可用检索词")
             return response
+        effective = options or SearchOptions(
+            title_boost=title_weight,
+            body_weight=body_weight,
+            section_weight=1.0,
+            rrf_k=RRF_K,
+            max_per_node=max_per_node,
+        )
         model = str(
             getattr(getattr(gateway, "config", None), "embedding_model", "") or ""
         )
@@ -219,8 +239,8 @@ def search(
             min_level=min_level,
             max_level=max_level,
             model=model,
-            title_weight=title_weight,
-            body_weight=body_weight,
+            title_weight=effective.title_boost,
+            body_weight=effective.body_weight,
         )
         query_input = QueryInput(text=query, tokens=tuple(query_tokens))
         has_vectors = bool(model) and store.has_vectors(model, book_ids)
@@ -260,14 +280,20 @@ def search(
             bm25_hits = store.bm25_chunks(query_input, filters, size)
         if effective_mode in {"vector", "hybrid", "hybrid_hier"} and query_vector:
             vector_hits = store.vector_chunks(query_vector, filters, size)
-        if effective_mode in {"hybrid_hier", "bm25_hier"}:
+        if (
+            effective_mode in {"hybrid_hier", "bm25_hier"}
+            and effective.section_weight > 0
+        ):
             node_hits = store.bm25_nodes(query_input, filters, size)
 
         bm25_ranks = _rank_map(bm25_hits)
         vector_ranks = _rank_map(vector_hits)
         node_ranks = _rank_map(node_hits)
         candidate_ids = set(bm25_ranks) | set(vector_ranks)
-        if effective_mode in {"hybrid_hier", "bm25_hier"}:
+        if (
+            effective_mode in {"hybrid_hier", "bm25_hier"}
+            and effective.section_weight > 0
+        ):
             for node_id in list(node_ranks)[:50]:
                 subtree_chunks = store.get_section_chunks(
                     node_id,
@@ -312,7 +338,11 @@ def search(
             elif effective_mode == "vector":
                 score = vector_scores.get(chunk_id, 0.0)
             else:
-                score = sum(1.0 / (RRF_K + rank) for rank in ranks.values())
+                score = sum(
+                    (effective.section_weight if signal == "section" else 1.0)
+                    / (effective.rrf_k + rank)
+                    for signal, rank in ranks.items()
+                )
             if not ranks and effective_mode not in {"hybrid_hier", "bm25_hier"}:
                 continue
             scored.append(
@@ -329,7 +359,7 @@ def search(
         selected = []
         for item in scored:
             node_id = item["node"]["node_id"]
-            if per_node.get(node_id, 0) >= max_per_node:
+            if per_node.get(node_id, 0) >= effective.max_per_node:
                 continue
             per_node[node_id] = per_node.get(node_id, 0) + 1
             selected.append(item)

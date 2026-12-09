@@ -8,13 +8,14 @@ from .backend import (
     create_backend,
     select_backend,
 )
-from .search import get_toc, list_books, read_section, search
+from .search import SearchOptions, get_toc, list_books, read_section, search
 from .store import connect_database, initialize_database
 
 __all__ = [
     "connect_database",
     "RetrievalBackend",
     "QueryInput",
+    "SearchOptions",
     "SqliteBackend",
     "create_backend",
     "select_backend",

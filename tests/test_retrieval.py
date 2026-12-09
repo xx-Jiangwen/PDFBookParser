@@ -13,6 +13,7 @@ from pdfbookparser.retrieval.chunker import chunk_node_content
 from pdfbookparser.retrieval.indexer import index_document
 from pdfbookparser.retrieval.mcp_server import handle_message
 from pdfbookparser.retrieval.search import (
+    SearchOptions,
     get_toc,
     list_books,
     read_section,
@@ -223,6 +224,28 @@ class IndexAndSearchTest(unittest.TestCase):
             )
         )
         self.assertTrue(bm25["hits"])
+
+    def test_section_weight_zero_matches_hybrid(self):
+        gateway = FakeEmbeddingGateway()
+        hybrid = search(
+            self.db,
+            "牛顿定律",
+            mode="hybrid",
+            top_k=5,
+            gateway=gateway,
+        )
+        disabled = search(
+            self.db,
+            "牛顿定律",
+            mode="hybrid_hier",
+            top_k=5,
+            gateway=gateway,
+            options=SearchOptions(section_weight=0),
+        )
+        self.assertEqual(
+            [hit["chunk"]["chunk_id"] for hit in hybrid["hits"]],
+            [hit["chunk"]["chunk_id"] for hit in disabled["hits"]],
+        )
 
     def test_filters_scope_diversity_expand_and_truncation(self):
         narrowed = search(
