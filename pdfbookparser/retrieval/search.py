@@ -1,0 +1,489 @@
+"""Backend-neutral RRF, hierarchy boosting and response shaping."""
+
+from __future__ import annotations
+
+import math
+import time
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+from .backend import RecallHit, RetrievalBackend, create_backend
+from .tokenizer import tokenize, unique_query_terms
+
+RRF_K = 60
+MODES = {"bm25", "vector", "hybrid", "hybrid_hier"}
+
+
+def _get_backend(
+    db: str,
+    backend: Optional[RetrievalBackend],
+    *,
+    create: bool = False,
+) -> Tuple[RetrievalBackend, bool]:
+    if backend is not None:
+        return backend, False
+    return create_backend("sqlite", db, create=create), True
+
+
+def _close_backend(backend: RetrievalBackend, owned: bool) -> None:
+    if owned and hasattr(backend, "close"):
+        backend.close()
+
+
+def list_books(
+    db: str,
+    *,
+    backend: Optional[RetrievalBackend] = None,
+) -> List[Dict[str, Any]]:
+    """List indexed books and their index counts."""
+    store, owned = _get_backend(db, backend)
+    try:
+        return store.list_books()
+    finally:
+        _close_backend(store, owned)
+
+
+def _book_summary(
+    node: Mapping[str, Any],
+    books: Mapping[str, Mapping[str, Any]],
+) -> Dict[str, Any]:
+    book = books.get(node["book_id"])
+    return {
+        "book_id": node["book_id"],
+        "title": book["title"] if book is not None else node["book_id"],
+    }
+
+
+def _node_hierarchy(
+    backend: RetrievalBackend,
+    node: Mapping[str, Any],
+) -> Dict[str, Any]:
+    parent = (
+        backend.get_node(node["parent_id"])
+        if node.get("parent_id")
+        else None
+    )
+    siblings = backend.get_children(node["book_id"], node.get("parent_id"))
+    previous = None
+    following = None
+    for index, sibling in enumerate(siblings):
+        if sibling["node_id"] != node["node_id"]:
+            continue
+        if index > 0:
+            previous = {
+                "node_id": siblings[index - 1]["node_id"],
+                "title": siblings[index - 1]["title"],
+            }
+        if index + 1 < len(siblings):
+            following = {
+                "node_id": siblings[index + 1]["node_id"],
+                "title": siblings[index + 1]["title"],
+            }
+        break
+    children = [
+        {
+            "node_id": child["node_id"],
+            "title": child["title"],
+            "page_start": child["page_start"],
+        }
+        for child in backend.get_children(node["book_id"], node["node_id"])
+    ]
+    return {
+        "depth": len(node.get("path", [])),
+        "parent": (
+            {
+                "node_id": parent["node_id"],
+                "title": parent["title"],
+                "level": parent["level"],
+            }
+            if parent is not None
+            else None
+        ),
+        "prev": previous,
+        "next": following,
+        "children": children,
+    }
+
+
+def _best_ancestor_rank(
+    node_id: str,
+    nodes: Mapping[str, Mapping[str, Any]],
+    node_ranks: Mapping[str, int],
+) -> Optional[int]:
+    best: Optional[int] = None
+    current: Optional[str] = node_id
+    seen: Set[str] = set()
+    while current and current not in seen:
+        seen.add(current)
+        rank = node_ranks.get(current)
+        if rank is not None:
+            best = rank if best is None else min(best, rank)
+        node = nodes.get(current)
+        current = node.get("parent_id") if node is not None else None
+    return best
+
+
+def _rank_map(hits: Sequence[RecallHit]) -> Dict[str, int]:
+    return {
+        hit.item_id: rank
+        for rank, hit in enumerate(hits, 1)
+    }
+
+
+def _query_vector(gateway: Optional[Any], query: str) -> Optional[List[float]]:
+    if gateway is None:
+        return None
+    vectors = gateway.embed([query])
+    if not vectors:
+        return None
+    return [float(value) for value in vectors[0]]
+
+
+def _empty_response(query: str, mode: str, started: float) -> Dict[str, Any]:
+    return {
+        "query": query,
+        "mode": mode,
+        "took_ms": int((time.monotonic() - started) * 1000),
+        "truncated": False,
+        "warnings": [],
+        "hits": [],
+    }
+
+
+def _filters(
+    *,
+    book_ids: Optional[Sequence[str]],
+    scope_node_id: Optional[str],
+    min_level: Optional[int],
+    max_level: Optional[int],
+    model: str,
+    title_weight: float,
+    body_weight: float,
+) -> Dict[str, Any]:
+    return {
+        "book_ids": list(book_ids or []),
+        "scope_node_id": scope_node_id,
+        "min_level": min_level,
+        "max_level": max_level,
+        "model": model,
+        "title_weight": title_weight,
+        "body_weight": body_weight,
+        "lead_weight": body_weight,
+    }
+
+
+def search(
+    db: str,
+    query: str,
+    *,
+    top_k: int = 5,
+    mode: str = "hybrid_hier",
+    book_ids: Optional[Sequence[str]] = None,
+    scope_node_id: Optional[str] = None,
+    min_level: Optional[int] = None,
+    max_level: Optional[int] = None,
+    context_chunks: int = 1,
+    expand: str = "chunk",
+    max_chars: int = 6000,
+    include_hierarchy: bool = True,
+    gateway: Optional[Any] = None,
+    title_weight: float = 2.0,
+    body_weight: float = 1.0,
+    max_per_node: int = 2,
+    backend: Optional[RetrievalBackend] = None,
+) -> Dict[str, Any]:
+    """Search through a backend and perform all fusion client-side."""
+    started = time.monotonic()
+    if mode not in MODES:
+        return {
+            **_empty_response(query, mode, started),
+            "error": "mode 必须是 bm25、vector、hybrid 或 hybrid_hier",
+        }
+    if expand not in {"chunk", "section"}:
+        return {
+            **_empty_response(query, mode, started),
+            "error": "expand 必须是 chunk 或 section",
+        }
+    store, owned = _get_backend(db, backend)
+    try:
+        response = _empty_response(query, mode, started)
+        query_tokens = tokenize(query)
+        if not query_tokens:
+            response["warnings"].append("查询没有可用检索词")
+            return response
+        model = str(
+            getattr(getattr(gateway, "config", None), "embedding_model", "") or ""
+        )
+        filters = _filters(
+            book_ids=book_ids,
+            scope_node_id=scope_node_id,
+            min_level=min_level,
+            max_level=max_level,
+            model=model,
+            title_weight=title_weight,
+            body_weight=body_weight,
+        )
+        has_vectors = bool(model) and store.has_vectors(model, book_ids)
+        query_vector: Optional[List[float]] = None
+        vector_error: Optional[str] = None
+        if mode in {"vector", "hybrid", "hybrid_hier"}:
+            if gateway is None or not getattr(gateway, "embedding_available", False):
+                vector_error = "查询向量不可用：缺少可用的 Embedding 网关"
+            elif not has_vectors:
+                vector_error = "索引中没有可用的块向量"
+            else:
+                query_vector = _query_vector(gateway, query)
+                if query_vector is None:
+                    vector_error = "查询向量化失败"
+        if mode == "vector" and vector_error:
+            response["error"] = vector_error
+            return response
+        if mode == "hybrid" and vector_error:
+            response["warnings"].append(vector_error + "，已降级为 bm25")
+            effective_mode = "bm25"
+        elif mode == "hybrid_hier" and vector_error:
+            response["warnings"].append(
+                vector_error + "，已降级为 bm25 + 章节信号"
+            )
+            effective_mode = "bm25_hier"
+        else:
+            effective_mode = mode
+
+        size = max(100, top_k * 30)
+        bm25_hits: List[RecallHit] = []
+        vector_hits: List[RecallHit] = []
+        node_hits: List[RecallHit] = []
+        if effective_mode != "vector":
+            bm25_hits = store.bm25_chunks(query_tokens, filters, size)
+        if effective_mode in {"vector", "hybrid", "hybrid_hier"} and query_vector:
+            vector_hits = store.vector_chunks(query_vector, filters, size)
+        if effective_mode in {"hybrid_hier", "bm25_hier"}:
+            node_hits = store.bm25_nodes(query_tokens, filters, size)
+
+        bm25_ranks = _rank_map(bm25_hits)
+        vector_ranks = _rank_map(vector_hits)
+        node_ranks = _rank_map(node_hits)
+        candidate_ids = set(bm25_ranks) | set(vector_ranks)
+        if effective_mode in {"hybrid_hier", "bm25_hier"}:
+            for node_id in list(node_ranks)[:50]:
+                subtree_chunks = store.get_section_chunks(
+                    node_id,
+                    include_descendants=True,
+                )
+                candidate_ids.update(
+                    chunk["chunk_id"]
+                    for chunk in subtree_chunks[:20]
+                )
+        if not candidate_ids:
+            return response
+
+        chunk_map = store.get_chunks(list(candidate_ids))
+        node_ids = [chunk["node_id"] for chunk in chunk_map.values()]
+        local_nodes = store.get_nodes(node_ids)
+        all_nodes = store.get_all_nodes(book_ids)
+        book_map = store.get_books(
+            list({chunk["book_id"] for chunk in chunk_map.values()})
+        )
+        scored: List[Dict[str, Any]] = []
+        bm25_scores = {hit.item_id: hit.score for hit in bm25_hits}
+        vector_scores = {hit.item_id: hit.score for hit in vector_hits}
+        for chunk_id in candidate_ids:
+            chunk = chunk_map.get(chunk_id)
+            node = local_nodes.get(chunk["node_id"]) if chunk is not None else None
+            if chunk is None or node is None:
+                continue
+            ranks: Dict[str, int] = {}
+            if chunk_id in bm25_ranks:
+                ranks["bm25"] = bm25_ranks[chunk_id]
+            if chunk_id in vector_ranks:
+                ranks["vector"] = vector_ranks[chunk_id]
+            section_rank = (
+                _best_ancestor_rank(chunk["node_id"], all_nodes, node_ranks)
+                if node_ranks
+                else None
+            )
+            if section_rank is not None:
+                ranks["section"] = section_rank
+            if effective_mode == "bm25":
+                score = bm25_scores.get(chunk_id, 0.0)
+            elif effective_mode == "vector":
+                score = vector_scores.get(chunk_id, 0.0)
+            else:
+                score = sum(1.0 / (RRF_K + rank) for rank in ranks.values())
+            if not ranks and effective_mode not in {"hybrid_hier", "bm25_hier"}:
+                continue
+            scored.append(
+                {
+                    "chunk": chunk,
+                    "node": node,
+                    "score": float(score),
+                    "ranks": ranks,
+                }
+            )
+        scored.sort(key=lambda item: (-item["score"], item["chunk"]["chunk_id"]))
+
+        per_node: Dict[str, int] = {}
+        selected = []
+        for item in scored:
+            node_id = item["node"]["node_id"]
+            if per_node.get(node_id, 0) >= max_per_node:
+                continue
+            per_node[node_id] = per_node.get(node_id, 0) + 1
+            selected.append(item)
+            if len(selected) >= top_k:
+                break
+
+        remaining = max(0, int(max_chars))
+        terms = unique_query_terms(query)
+        for item in selected:
+            chunk = item["chunk"]
+            node = item["node"]
+            before: List[str] = []
+            after: List[str] = []
+            text = chunk["text"]
+            page_start = chunk["page_start"]
+            page_end = chunk["page_end"]
+            if expand == "section":
+                section_chunks = store.get_section_chunks(node["node_id"])
+                text = "\n\n".join(value["text"] for value in section_chunks)
+                pages = [
+                    page
+                    for value in section_chunks
+                    for page in (value["page_start"], value["page_end"])
+                    if page is not None
+                ]
+                page_start = min(pages) if pages else node["page_start"]
+                page_end = max(pages) if pages else node["page_end"]
+            else:
+                neighbors = store.get_chunk_neighbors(chunk["chunk_id"], context_chunks)
+                before = [value["text"] for value in neighbors["before"]]
+                after = [value["text"] for value in neighbors["after"]]
+            content_length = len(text) + sum(len(value) for value in before + after)
+            if content_length > remaining:
+                text = text[:remaining]
+                before = []
+                after = []
+                content_length = len(text)
+                response["truncated"] = True
+            remaining -= content_length
+            if not text and response["hits"]:
+                response["truncated"] = True
+                break
+            response["hits"].append(
+                {
+                    "rank": len(response["hits"]) + 1,
+                    "score": round(float(item["score"]), 6),
+                    "book": _book_summary(node, book_map),
+                    "chunk": {
+                        "chunk_id": chunk["chunk_id"],
+                        "text": text,
+                        "page_start": page_start,
+                        "page_end": page_end,
+                    },
+                    "location": {
+                        "node_id": node["node_id"],
+                        "title": node["title"],
+                        "level": node["level"],
+                        "path": node["path"],
+                        "breadcrumb": " > ".join(node["path"]),
+                        "page_range": [node["page_start"], node["page_end"]],
+                        "printed_page": node["printed_page"],
+                    },
+                    "hierarchy": (
+                        _node_hierarchy(store, node)
+                        if include_hierarchy
+                        else {}
+                    ),
+                    "context": {"before": before, "after": after},
+                    "match": {"ranks": item["ranks"], "terms": terms},
+                }
+            )
+            if remaining <= 0:
+                response["truncated"] = True
+                break
+        response["took_ms"] = int((time.monotonic() - started) * 1000)
+        return response
+    finally:
+        _close_backend(store, owned)
+
+
+def get_toc(
+    db: str,
+    book_id: str,
+    *,
+    node_id: Optional[str] = None,
+    max_depth: Optional[int] = None,
+    backend: Optional[RetrievalBackend] = None,
+) -> Dict[str, Any]:
+    """Return a book TOC or a subtree through the selected backend."""
+    store, owned = _get_backend(db, backend)
+    try:
+        return store.get_toc(book_id, node_id=node_id, max_depth=max_depth)
+    finally:
+        _close_backend(store, owned)
+
+
+def read_section(
+    db: str,
+    node_id: str,
+    *,
+    include_descendants: bool = False,
+    max_chars: int = 12000,
+    backend: Optional[RetrievalBackend] = None,
+) -> Dict[str, Any]:
+    """Read one section, optionally including descendant sections."""
+    store, owned = _get_backend(db, backend)
+    try:
+        node = store.get_node(node_id)
+        if node is None:
+            raise ValueError("未找到节点：%s" % node_id)
+        chunks = store.get_section_chunks(
+            node_id,
+            include_descendants=include_descendants,
+        )
+        parts: List[str] = []
+        remaining = max(0, int(max_chars))
+        truncated = False
+        output_chunks: List[Dict[str, Any]] = []
+        for chunk in chunks:
+            label = (
+                "[PDF 页 %s]" % chunk["page_start"]
+                if chunk["page_start"] is not None
+                else ""
+            )
+            piece = (label + "\n" if label else "") + chunk["text"]
+            if len(piece) > remaining:
+                piece = piece[:remaining]
+                truncated = True
+            if piece:
+                parts.append(piece)
+                remaining -= len(piece)
+            output_chunks.append(
+                {
+                    "chunk_id": chunk["chunk_id"],
+                    "node_id": chunk["node_id"],
+                    "page_start": chunk["page_start"],
+                    "page_end": chunk["page_end"],
+                    "text": piece,
+                }
+            )
+            if remaining <= 0:
+                truncated = True
+                break
+        return {
+            "node": {
+                "node_id": node["node_id"],
+                "book_id": node["book_id"],
+                "title": node["title"],
+                "level": node["level"],
+                "path": node["path"],
+                "breadcrumb": " > ".join(node["path"]),
+                "page_start": node["page_start"],
+                "page_end": node["page_end"],
+                "printed_page": node["printed_page"],
+            },
+            "text": "\n\n".join(parts),
+            "chunks": output_chunks,
+            "truncated": truncated,
+        }
+    finally:
+        _close_backend(store, owned)

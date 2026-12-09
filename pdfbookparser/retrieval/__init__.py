@@ -1,0 +1,19 @@
+"""Structure-aware retrieval for parsed PDF books."""
+
+from .indexer import index_document
+from .backend import RetrievalBackend, SqliteBackend, create_backend
+from .search import get_toc, list_books, read_section, search
+from .store import connect_database, initialize_database
+
+__all__ = [
+    "connect_database",
+    "RetrievalBackend",
+    "SqliteBackend",
+    "create_backend",
+    "get_toc",
+    "index_document",
+    "initialize_database",
+    "list_books",
+    "read_section",
+    "search",
+]
