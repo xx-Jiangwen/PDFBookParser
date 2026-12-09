@@ -1,0 +1,40 @@
+{
+  "nodes": {
+    "book:1": {
+      "node_id": "book:1",
+      "parent_id": null,
+      "level": 1,
+      "title": "第一章",
+      "path": [
+        "第一章"
+      ],
+      "printed_page": 1
+    },
+    "book:2": {
+      "node_id": "book:2",
+      "parent_id": "book:1",
+      "level": 2,
+      "title": "第一节",
+      "path": [
+        "第一章",
+        "第一节"
+      ],
+      "printed_page": 2
+    }
+  },
+  "chunks": {
+    "book:2": [
+      {
+        "chunk_id": "book:2:0",
+        "node_id": "book:2",
+        "text": "牛顿第二定律说明物体加速度与合外力和质量有关。牛顿第二定律说明物体加速度与合外力和质量有关。牛顿第二定律说明物体加速度与合外力和质量有关。",
+        "char_count": 150,
+        "block_types": [
+          "paragraph"
+        ],
+        "page_start": 2,
+        "page_end": 2
+      }
+    ]
+  }
+}
