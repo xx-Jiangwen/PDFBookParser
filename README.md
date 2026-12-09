@@ -239,6 +239,37 @@ python3 -m pdfbookparser eval run \
 
 报告输出 `report.json` 与带总表的 `report.md`。真实书籍金标和报告放在被忽略的 `output/eval/`，不得提交；仓库测试只使用自编合成数据。格式、审核流程和指标定义见 [评测说明](docs/评测说明.md)。
 
+## 检索与 MCP
+
+对已解析 JSON 建立带目录层级、页码、词法与向量信号的本地索引：
+
+```bash
+python3 -m pdfbookparser index \
+  --config config.local.json \
+  --input output/book/online-vlm.json \
+  --book-id book-id \
+  --db output/index/library.db
+
+python3 -m pdfbookparser search "加速度的方向" \
+  --db output/index/library.db \
+  --mode hybrid_hier
+```
+
+支持 `bm25`、`vector`、`hybrid`、`hybrid_hier`。无向量时自动降级并返回 warning；`vector` 模式会明确报错。结果包含正文、面包屑、父/前/后/子节点和页码。
+
+HTTP 提供 `/api/library`、`/api/search`、`/api/toc`、`/api/section`，浏览器页面为 `search.html`。
+
+MCP stdio 服务：
+
+```bash
+claude mcp add pdfbookparser -- \
+  python3 -m pdfbookparser mcp \
+  --db "/absolute/path/to/output/index/library.db" \
+  --config "/absolute/path/to/config.local.json"
+```
+
+默认后端为 SQLite；`--backend es` 已注册，但 Elasticsearch 实现尚未完成。数据模型、客户端 RRF 和工具定义见 [检索设计](docs/检索设计.md)。
+
 ## 调试查看器
 
 启动本地服务后，在首页右上方打开“调试查看器”。服务默认扫描仓库 `output/` 和本地结果缓存；其他 artifacts 根目录可重复传入：
@@ -261,6 +292,7 @@ pdfbookparser/
   matcher.py         # 标题强/弱匹配
   backfill.py        # 内容回填与结构化输出
   evaluation.py      # 离线金标草稿、指标计算与报告
+  retrieval/         # 结构感知索引、后端、检索、MCP
   pipeline.py        # 端到端编排
   cli.py             # 命令行入口
   server.py          # 展示页与本地解析服务（/api/health、/api/sample、/api/parse、/vendor/*）
