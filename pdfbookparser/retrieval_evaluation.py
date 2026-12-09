@@ -831,6 +831,7 @@ def _mean(values: Iterable[float]) -> float:
 
 
 def aggregate_metrics(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Aggregate per-query retrieval metrics into section/page/block groups."""
     if not rows:
         return {
             "count": 0,
@@ -883,6 +884,7 @@ def bootstrap_pair(
     seed: int,
     iterations: int = 2000,
 ) -> Dict[str, Any]:
+    """Estimate the paired mean difference and its bootstrap confidence interval."""
     if len(left) != len(right) or not left:
         return {"diff": 0.0, "ci95": [0.0, 0.0], "left_only": 0, "right_only": 0}
     rng = random.Random(seed)
@@ -1377,6 +1379,7 @@ def _fmt(value: Any, digits: int = 4) -> str:
 
 
 def render_retrieval_report(report: Mapping[str, Any]) -> str:
+    """Render the retrieval comparison report as Markdown."""
     unreviewed = any(item.get("has_unreviewed") for item in report["datasets"])
     title = "# 检索评测"
     if unreviewed:
@@ -1707,9 +1710,10 @@ def render_retrieval_report(report: Mapping[str, Any]) -> str:
 
 
 def render_failures(
-    report: Mapping[str, Any],
+    _report: Mapping[str, Any],
     rows_by_run: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> str:
+    """Render failures with BM25 and hierarchy results side by side."""
     lines = ["# 检索失败明细", ""]
     backend_names = sorted(
         {
@@ -1800,6 +1804,7 @@ def render_failures(
 
 
 def retrieval_eval_main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run the ``eval-retrieval`` command-line interface."""
     parser = argparse.ArgumentParser(
         prog="pdfbookparser eval-retrieval",
         description="合成问答检索评测",
