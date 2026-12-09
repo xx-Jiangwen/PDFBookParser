@@ -1,0 +1,215 @@
+{
+  "title": "合成检索书",
+  "level": 0,
+  "page_start": 0,
+  "page_end": 29,
+  "content": [],
+  "children": [
+    {
+      "title": "第一章 力学基础",
+      "level": 1,
+      "page_start": 0,
+      "page_end": 13,
+      "content": [
+        {
+          "type": "paragraph",
+          "text": "本章介绍运动、力与测量的基本概念。",
+          "page_idx": 0
+        }
+      ],
+      "metadata": {
+        "source": "llm",
+        "toc_page_no": 1,
+        "content_page_start": 0
+      },
+      "children": [
+        {
+          "title": "第一节 牛顿定律",
+          "level": 2,
+          "page_start": 2,
+          "page_end": 5,
+          "content": [
+            {
+              "type": "paragraph",
+              "text": "牛顿第二定律说明物体加速度与合外力成正比，与质量成反比。",
+              "page_idx": 2
+            },
+            {
+              "type": "title",
+              "text": "问题",
+              "page_idx": 3
+            },
+            {
+              "type": "paragraph",
+              "text": "当合外力方向改变时，加速度的方向也随之改变。",
+              "page_idx": 3
+            },
+            {
+              "type": "table",
+              "text": "实验记录：质量与加速度数据表。",
+              "page_idx": 4
+            },
+            {
+              "type": "paragraph",
+              "text": "公式可以写成 F 等于 m 乘以 a。",
+              "page_idx": 5
+            }
+          ],
+          "metadata": {
+            "source": "llm",
+            "toc_page_no": 2,
+            "content_page_start": 2
+          },
+          "children": [
+            {
+              "title": "力的方向",
+              "level": 3,
+              "page_start": 3,
+              "page_end": 3,
+              "content": [
+                {
+                  "type": "paragraph",
+                  "text": "力是矢量，方向会影响物体运动状态。",
+                  "page_idx": 3
+                }
+              ],
+              "metadata": {
+                "source": "inferred",
+                "inferred": true
+              },
+              "children": []
+            }
+          ]
+        },
+        {
+          "title": "第二节 打点计时器",
+          "level": 2,
+          "page_start": 6,
+          "page_end": 9,
+          "content": [
+            {
+              "type": "paragraph",
+              "text": "使用打点计时器时先固定纸带，再接通电源并拉动纸带。",
+              "page_idx": 6
+            },
+            {
+              "type": "list",
+              "text": "记录点距，计算时间间隔，求平均速度。",
+              "page_idx": 7
+            }
+          ],
+          "metadata": {
+            "source": "llm",
+            "toc_page_no": 6,
+            "content_page_start": 6
+          },
+          "children": []
+        },
+        {
+          "title": "第三节 摩擦力",
+          "level": 2,
+          "page_start": 10,
+          "page_end": 13,
+          "content": [
+            {
+              "type": "paragraph",
+              "text": "滑动摩擦力阻碍物体间的相对运动，静摩擦力可以维持物体静止。",
+              "page_idx": 10
+            }
+          ],
+          "metadata": {
+            "source": "llm",
+            "toc_page_no": 10,
+            "content_page_start": 10
+          },
+          "children": []
+        }
+      ]
+    },
+    {
+      "title": "第二章 运动与生活",
+      "level": 1,
+      "page_start": 14,
+      "page_end": 25,
+      "content": [],
+      "metadata": {
+        "source": "llm",
+        "toc_page_no": 14,
+        "content_page_start": 14
+      },
+      "children": [
+        {
+          "title": "第一节 超重和失重",
+          "level": 2,
+          "page_start": 15,
+          "page_end": 17,
+          "content": [
+            {
+              "type": "paragraph",
+              "text": "超重时支持力大于重力，失重时支持力小于重力。",
+              "page_idx": 15
+            }
+          ],
+          "metadata": {
+            "source": "llm",
+            "toc_page_no": 15,
+            "content_page_start": 15
+          },
+          "children": []
+        },
+        {
+          "title": "第二节 自由落体",
+          "level": 2,
+          "page_start": 18,
+          "page_end": 20,
+          "content": [
+            {
+              "type": "paragraph",
+              "text": "自由落体运动的加速度接近重力加速度 g，与物体质量无关。",
+              "page_idx": 18
+            },
+            {
+              "type": "image",
+              "text": "图：自由落体频闪照片",
+              "page_idx": 19
+            },
+            {
+              "type": "image",
+              "text": "",
+              "page_idx": 20
+            }
+          ],
+          "metadata": {
+            "source": "llm",
+            "toc_page_no": 18,
+            "content_page_start": 18
+          },
+          "children": []
+        },
+        {
+          "title": "空白目录小节",
+          "level": 2,
+          "page_start": 21,
+          "page_end": 21,
+          "content": [],
+          "metadata": {
+            "source": "llm",
+            "toc_page_no": 21,
+            "content_page_start": 21
+          },
+          "children": []
+        }
+      ]
+    }
+  ],
+  "page_count": 30,
+  "toc_pages": [
+    1
+  ],
+  "metadata": {
+    "parser_version": "0.2.0",
+    "source": {
+      "pdf": ""
+    }
+  }
+}
