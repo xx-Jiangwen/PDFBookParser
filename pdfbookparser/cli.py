@@ -508,6 +508,10 @@ def main(argv: Optional[list] = None) -> int:
         from .evaluation import eval_main
 
         return eval_main(arguments[1:])
+    if arguments[:1] == ["eval-retrieval"]:
+        from .retrieval_evaluation import retrieval_eval_main
+
+        return retrieval_eval_main(arguments[1:])
     if arguments[:1] and arguments[0] in {
         "index",
         "search",
