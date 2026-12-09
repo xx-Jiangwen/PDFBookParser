@@ -1,6 +1,7 @@
 """Offline tests for synthetic retrieval evaluation."""
 
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -362,6 +363,8 @@ class MetricsTest(unittest.TestCase):
         self.assertFalse(metrics["page_recall"]["recall@1"])
         self.assertTrue(metrics["page_recall"]["recall@3"])
         self.assertEqual(metrics["block_rank"], 2)
+        self.assertAlmostEqual(metrics["mrr@10"], 0.5)
+        self.assertAlmostEqual(metrics["ndcg@3"], 1 / math.log2(3))
         self.assertFalse(metrics["near_miss@3"])
         near = evaluate_rankings(
             question,
