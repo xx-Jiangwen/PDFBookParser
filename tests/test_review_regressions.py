@@ -237,7 +237,7 @@ class TocChunkTests(unittest.TestCase):
             "items": [{"title": "第一章 绪论", "level": 1, "page": 6}]
         }
         gateway.merge_toc = lambda text, images, pages=None: {
-            "items": [{"title": "第一章 绪论", "level": 1, "page": None}]
+            "items": [{"title": "第一章 绪论", "level": 1, "page": 6}]
         }
         config = Config(
             llm_base_url="x",

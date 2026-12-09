@@ -219,7 +219,11 @@ def _normalize_items(raw: Any, source: str) -> List[TocItem]:
                 page_source=(
                     "image"
                     if page_no is not None and source == "vlm"
-                    else ("text" if page_no is not None else None)
+                    else (
+                        "text"
+                        if page_no is not None and source in {"llm", "fallback"}
+                        else None
+                    )
                 ),
             )
         )
