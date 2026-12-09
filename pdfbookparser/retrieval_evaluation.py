@@ -65,6 +65,7 @@ def _chapter_for_node(
 def collect_book_chunks(
     backend: RetrievalBackend,
     book_id: str,
+    min_chunk_chars: int = 100,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Return all chunks and deterministic eligibility metadata for one book."""
     nodes = backend.get_all_nodes([book_id])
@@ -85,7 +86,10 @@ def collect_book_chunks(
             }
             chunks.append(row)
             types = set(chunk.get("block_types") or [])
-            if int(chunk.get("char_count") or len(chunk.get("text", ""))) < 100:
+            if (
+                int(chunk.get("char_count") or len(chunk.get("text", "")))
+                < min_chunk_chars
+            ):
                 continue
             if types == {"table"}:
                 continue
@@ -108,6 +112,11 @@ def index_fingerprint(chunks: Sequence[Mapping[str, Any]]) -> str:
     )
 
 
+def stable_split(chunk_id: str) -> str:
+    """Assign one chunk and all of its questions to a deterministic split."""
+    return "dev" if hashlib.sha256(chunk_id.encode("utf-8")).digest()[0] % 2 == 0 else "test"
+
+
 def sample_chunks_by_chapter(
     eligible: Sequence[Mapping[str, Any]],
     target: int,
@@ -116,6 +125,11 @@ def sample_chunks_by_chapter(
     """Deterministically sample chunks proportionally by top-level chapter."""
     if target <= 0 or not eligible:
         return []
+    if target >= len(eligible):
+        return sorted(
+            (dict(chunk) for chunk in eligible),
+            key=lambda chunk: str(chunk["chunk_id"]),
+        )
     by_chapter: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for chunk in eligible:
         by_chapter.setdefault(str(chunk["chapter_id"]), {}).setdefault(
@@ -442,13 +456,18 @@ def generate_dataset(
     seed: int,
     cache_dir: str,
     out_path: str,
+    min_chunk_chars: int = 100,
     max_concurrency: int = 4,
     gen_temperature: Optional[float] = 0.5,
 ) -> Dict[str, Any]:
     """Generate and validate a synthetic retrieval dataset."""
     if gen_temperature is not None:
         config.llm_temperature = float(gen_temperature)
-    chunks, eligible = collect_book_chunks(backend, book_id)
+    chunks, eligible = collect_book_chunks(
+        backend,
+        book_id,
+        min_chunk_chars=min_chunk_chars,
+    )
     sampled = sample_chunks_by_chapter(eligible, target_chunks, seed)
     sampled_ids = {chunk["chunk_id"] for chunk in sampled}
     previous: Dict[str, Any] = {}
@@ -487,9 +506,11 @@ def generate_dataset(
         resumed_retained.append(item)
         resumed_chunks.add(chunk_id)
     previous_stats = previous.get("stats") or {}
-    previous_complete = bool(previous_stats) and not previous_stats.get(
-        "incomplete",
-        False,
+    previous_complete = (
+        bool(previous_stats)
+        and not previous_stats.get("incomplete", False)
+        and int(previous.get("min_chunk_chars") or 100) == min_chunk_chars
+        and int(previous_stats.get("sampled_chunks") or 0) == len(sampled)
     )
     fingerprint = index_fingerprint(chunks)
     cache = PromptCache(cache_dir, gateway)
@@ -687,6 +708,7 @@ def generate_dataset(
     dataset = {
         "book_id": book_id,
         "backend": backend_name,
+        "min_chunk_chars": min_chunk_chars,
         "index_fingerprint": fingerprint,
         "seed": seed,
         "model": config.llm_model,
@@ -698,6 +720,7 @@ def generate_dataset(
         "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "stats": {
             "sampled_chunks": len(sampled),
+            "eligible_chunks": len(eligible),
             "generated": generated,
             "kept": len(retained),
             "type_counts": {
@@ -940,6 +963,25 @@ def evaluate_rankings(
         for node_id, node in hierarchy.items()
         if node.get("parent_id") == gold_node
     )
+    ancestors = set()
+    current = gold_node
+    seen = set()
+    while current and current not in seen:
+        seen.add(current)
+        ancestors.add(current)
+        node = hierarchy.get(current, {})
+        current = node.get("parent_id")
+    top_nodes = {}
+    for node_id, node in hierarchy.items():
+        current = node_id
+        seen = set()
+        while current and current not in seen:
+            seen.add(current)
+            parent = hierarchy.get(current, {}).get("parent_id")
+            if not parent:
+                break
+            current = parent
+        top_nodes[node_id] = current
     near_miss = (
         section_rank is None
         and any(
@@ -966,6 +1008,14 @@ def evaluate_rankings(
         },
         "block_rank": block_rank,
         "near_miss@3": near_miss,
+        "ancestor_hit@3": any(
+            node_id in ancestors
+            for node_id in section_ranking[:3]
+        ),
+        "chapter_hit@3": any(
+            top_nodes.get(node_id) == top_nodes.get(gold_node)
+            for node_id in section_ranking[:3]
+        ),
     }
 
 
@@ -985,6 +1035,8 @@ def aggregate_metrics(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
             "mrr@10": 0.0,
             "ndcg@3": 0.0,
             "near_miss@3": 0.0,
+            "ancestor_hit@3": 0.0,
+            "chapter_hit@3": 0.0,
         }
     return {
         "count": len(rows),
@@ -1016,6 +1068,14 @@ def aggregate_metrics(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
         "ndcg@3": _mean(row["metrics"]["ndcg@3"] for row in rows),
         "near_miss@3": _mean(
             bool(row["metrics"]["near_miss@3"])
+            for row in rows
+        ),
+        "ancestor_hit@3": _mean(
+            bool(row["metrics"].get("ancestor_hit@3"))
+            for row in rows
+        ),
+        "chapter_hit@3": _mean(
+            bool(row["metrics"].get("chapter_hit@3"))
             for row in rows
         ),
     }
@@ -1247,6 +1307,9 @@ def run_evaluation(
                         "mode": mode,
                         "book_id": dataset["book_id"],
                         "qid": question["qid"],
+                        "split": stable_split(
+                            question.get("gold", {}).get("chunk_id", "")
+                        ),
                         "type": question["type"],
                         "overlap": question["overlap"],
                         "chapter": (
@@ -1847,6 +1910,16 @@ def render_retrieval_report(report: Mapping[str, Any]) -> str:
                     for row in main
                 )
             )
+            for metric in ("ancestor_hit@3", "chapter_hit@3"):
+                lines.append(
+                    "| %s | %s |" % (
+                        metric,
+                        " | ".join(
+                            _fmt(row.get(metric))
+                            for row in main
+                        ),
+                    )
+                )
         lines.append("")
 
     lines.extend(
@@ -2144,6 +2217,7 @@ def retrieval_eval_main(argv: Optional[Sequence[str]] = None) -> int:
     gen = subparsers.add_parser("gen")
     gen.add_argument("--book-id", required=True)
     gen.add_argument("--chunks-per-book", type=int)
+    gen.add_argument("--min-chunk-chars", type=int, default=100)
     gen.add_argument("--seed", type=int, default=DEFAULT_SEED)
     gen.add_argument("--backend", choices=["es", "sqlite"])
     gen.add_argument("--out")
@@ -2229,6 +2303,7 @@ def retrieval_eval_main(argv: Optional[Sequence[str]] = None) -> int:
                     seed=args.seed,
                     cache_dir=os.path.join(DEFAULT_OUTPUT, "cache"),
                     out_path=out_path,
+                    min_chunk_chars=max(0, args.min_chunk_chars),
                     max_concurrency=args.max_concurrency,
                     gen_temperature=args.gen_temperature,
                 )

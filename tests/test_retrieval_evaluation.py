@@ -27,6 +27,7 @@ from pdfbookparser.retrieval_evaluation import (
     review_dataset,
     run_evaluation,
     sample_chunks_by_chapter,
+    stable_split,
 )
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "retrieval" / "synthetic.json"
@@ -84,6 +85,10 @@ class RetrievalEvaluationSampleTest(unittest.TestCase):
         self.assertTrue(all(count <= 2 for count in per_node.values()))
         chapters = [item["chapter_id"] for item in first]
         self.assertGreater(chapters.count("c1"), chapters.count("c3"))
+        self.assertEqual(
+            len(sample_chunks_by_chapter(chunks, len(chunks), 20261209)),
+            len(chunks),
+        )
 
     def test_overlap_and_rule_filters(self):
         self.assertGreater(question_overlap("牛顿第二定律", "牛顿第二定律内容"), 0.5)
@@ -257,6 +262,15 @@ class DatasetGenerationTest(unittest.TestCase):
         backend.chunks["book:2"].extend(
             [
                 {
+                    "chunk_id": "book:2:medium",
+                    "node_id": "book:2",
+                    "text": "中等长度正文" * 10,
+                    "char_count": 80,
+                    "block_types": ["paragraph"],
+                    "page_start": 3,
+                    "page_end": 3,
+                },
+                {
                     "chunk_id": "book:2:short",
                     "node_id": "book:2",
                     "text": "太短",
@@ -280,6 +294,15 @@ class DatasetGenerationTest(unittest.TestCase):
         self.assertEqual(
             [item["chunk_id"] for item in eligible],
             ["book:2:0"],
+        )
+        _chunks, relaxed = collect_book_chunks(
+            backend,
+            "book",
+            min_chunk_chars=60,
+        )
+        self.assertEqual(
+            [item["chunk_id"] for item in relaxed],
+            ["book:2:0", "book:2:medium"],
         )
 
     def test_failed_generation_is_not_reused_from_cache(self):
@@ -461,12 +484,20 @@ class MetricsTest(unittest.TestCase):
         self.assertAlmostEqual(metrics["mrr@10"], 0.5)
         self.assertAlmostEqual(metrics["ndcg@3"], 1 / math.log2(3))
         self.assertFalse(metrics["near_miss@3"])
+        self.assertTrue(metrics["ancestor_hit@3"])
+        self.assertTrue(metrics["chapter_hit@3"])
         near = evaluate_rankings(
             question,
             [hits[0]],
             hierarchy=hierarchy,
         )
         self.assertTrue(near["near_miss@3"])
+        self.assertFalse(near["ancestor_hit@3"])
+        self.assertTrue(near["chapter_hit@3"])
+        self.assertEqual(
+            stable_split("same-chunk"),
+            stable_split("same-chunk"),
+        )
 
     def test_aggregate_bootstrap_and_report_sections(self):
         rows = [
