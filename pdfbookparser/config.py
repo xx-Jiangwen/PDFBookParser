@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass, fields
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 
 def _as_bool(value: Any) -> bool:
@@ -24,6 +24,19 @@ def _as_int(value: Any) -> int:
 
 def _as_float(value: Any) -> float:
     return float(str(value).strip())
+
+
+def _as_stream(value: Any) -> Union[str, bool]:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"auto", "true", "false"}:
+        return text
+    if text in {"1", "yes", "y", "on"}:
+        return True
+    if text in {"0", "no", "n", "off"}:
+        return False
+    raise ValueError("stream 取值必须是 auto、true 或 false")
 
 
 _ENV_MAP = {
@@ -42,6 +55,8 @@ _ENV_MAP = {
     "PDFBP_EMBEDDING_BATCH_SIZE": ("embedding_batch_size", _as_int),
     "PDFBP_LLM_TIMEOUT": ("llm_timeout", _as_float),
     "PDFBP_LLM_TEMPERATURE": ("llm_temperature", _as_float),
+    "PDFBP_LLM_STREAM": ("llm_stream", _as_stream),
+    "PDFBP_VLM_STREAM": ("vlm_stream", _as_stream),
     "PDFBP_IMAGES_DIR": ("images_dir", str),
     "PDFBP_ENABLE_LLM": ("enable_llm", _as_bool),
     "PDFBP_ENABLE_VLM": ("enable_vlm", _as_bool),
@@ -93,6 +108,8 @@ class Config:
         embedding_batch_size: 单次 Embedding 请求的最大文本数，默认 25。
         llm_timeout: 单次模型调用超时（秒）。
         llm_temperature: 采样温度。
+        llm_stream: LLM 流式策略，``auto`` / ``true`` / ``false``。
+        vlm_stream: VLM 流式策略，``auto`` / ``true`` / ``false``。
         enable_llm: 是否允许调用语言模型。
         enable_vlm: 是否允许调用视觉语言模型。
         enable_embeddings: 是否允许调用 Embedding 模型。
@@ -134,6 +151,8 @@ class Config:
     embedding_batch_size: int = 25
     llm_timeout: float = 90.0
     llm_temperature: float = 0.0
+    llm_stream: Union[str, bool] = "auto"
+    vlm_stream: Union[str, bool] = "auto"
     enable_llm: bool = True
     enable_vlm: bool = True
     enable_embeddings: bool = True
@@ -252,4 +271,10 @@ class Config:
             if getattr(self, name) <= 0:
                 setattr(self, name, 1)
         self.llm_max_retries = max(0, int(self.llm_max_retries))
+        self.llm_stream = _as_stream(self.llm_stream)
+        self.vlm_stream = _as_stream(self.vlm_stream)
+        if isinstance(self.llm_stream, str):
+            self.llm_stream = self.llm_stream.lower()
+        if isinstance(self.vlm_stream, str):
+            self.vlm_stream = self.vlm_stream.lower()
         self.toc_scan_pages = max(0, int(self.toc_scan_pages))

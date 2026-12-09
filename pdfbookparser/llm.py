@@ -16,7 +16,7 @@ import re
 import socket
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .config import Config
 from .models import PAGE_NON_TOC, PAGE_TOC
@@ -96,6 +96,53 @@ def normalize_page_type(value: Any) -> Optional[str]:
     return None
 
 
+def _parse_sse_stream(stream: Iterable[Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Parse OpenAI-compatible SSE data lines into content and final usage."""
+    parts: List[str] = []
+    usage: Optional[Dict[str, Any]] = None
+    for raw_line in stream:
+        if isinstance(raw_line, bytes):
+            line = raw_line.decode("utf-8", errors="replace")
+        else:
+            line = str(raw_line)
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data_text = line[5:].strip()
+        if not data_text:
+            continue
+        if data_text == "[DONE]":
+            break
+        try:
+            data = json.loads(data_text)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        error = data.get("error")
+        if error:
+            raise ValueError("stream error: %s" % error)
+        chunk_usage = data.get("usage")
+        if isinstance(chunk_usage, dict):
+            usage = chunk_usage
+        for choice in data.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                continue
+            content = delta.get("content")
+            if isinstance(content, str):
+                parts.append(content)
+            elif isinstance(content, list):
+                parts.extend(
+                    part.get("text", "")
+                    for part in content
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                )
+    return "".join(parts), usage
+
+
 class ModelGateway:
     """模型能力网关，统一处理提示词、JSON 解析与降级标记。"""
 
@@ -109,6 +156,7 @@ class ModelGateway:
         self.calls = {"llm": 0, "vlm": 0, "embedding": 0}
         self._lock = threading.RLock()
         self._channel_errors = {"llm": 0, "vlm": 0}
+        self._model_stream_required: Dict[str, bool] = {}
         self.call_records: List[Dict[str, Any]] = []
 
     # ------------------------------------------------------------------ 能力
@@ -148,6 +196,27 @@ class ModelGateway:
             raise ValueError("模型接口返回非 JSON 对象")
         return data
 
+    def _post_stream(
+        self,
+        url: str,
+        payload: Dict[str, Any],
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        stream_payload = dict(payload)
+        stream_payload["stream"] = True
+        stream_payload["stream_options"] = {"include_usage": True}
+        body = json.dumps(stream_payload, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Bearer %s" % self.config.llm_api_key,
+            },
+        )
+        with urllib.request.urlopen(request, timeout=self.config.llm_timeout) as response:
+            return _parse_sse_stream(response)
+
     def _chat_url(self) -> str:
         base = self.config.llm_base_url.rstrip("/")
         if base.endswith("/chat/completions"):
@@ -174,95 +243,141 @@ class ModelGateway:
             "messages": messages,
             "temperature": self.config.llm_temperature,
         }
+        stream_setting = getattr(
+            self.config,
+            "vlm_stream" if channel == "vlm" else "llm_stream",
+            "auto",
+        )
+        streamed = self._should_stream(model, channel)
+        stream_switched = False
         retries = max(0, int(getattr(self.config, "llm_max_retries", 2)))
-        for attempt in range(retries + 1):
+        attempt = 0
+        while True:
             try:
                 with self._lock:
                     self.calls["vlm" if channel == "vlm" else "llm"] += 1
-                data = self._post(self._chat_url(), payload)
+                if streamed:
+                    content, usage = self._post_stream(self._chat_url(), payload)
+                else:
+                    data = self._post(self._chat_url(), payload)
+                    choices = data.get("choices") or []
+                    message = choices[0].get("message") if choices else None
+                    content = message.get("content") if isinstance(message, dict) else None
+                    if isinstance(content, list):
+                        content = "".join(
+                            part.get("text", "") if isinstance(part, dict) else str(part)
+                            for part in content
+                        )
+                    usage = data.get("usage")
                 with self._lock:
                     self._channel_errors[channel] = 0
-                break
+                if not isinstance(content, str) or not content.strip():
+                    self._record_failure(
+                        messages, model, purpose, channel, pages, attempt,
+                        "empty response", time.monotonic() - started,
+                        streamed=streamed,
+                    )
+                    self.note("%s 返回空内容" % purpose)
+                    _LOG.warning(
+                        "chat channel=%s task=%s status=empty stream=%s elapsed=%.1fs",
+                        channel, purpose, streamed, time.monotonic() - started,
+                    )
+                    return None
+                self._record_call(
+                    messages, model, purpose, channel, pages, attempt, content,
+                    usage,
+                    elapsed=time.monotonic() - started,
+                    streamed=streamed,
+                )
+                _LOG.info(
+                    "chat channel=%s task=%s status=ok stream=%s elapsed=%.1fs",
+                    channel, purpose, streamed, time.monotonic() - started,
+                )
+                return content
             except urllib.error.HTTPError as exc:
                 detail = ""
                 try:
                     detail = exc.read().decode("utf-8", errors="replace")[:300]
                 except Exception:
                     pass
+                if self.config.llm_api_key:
+                    detail = detail.replace(self.config.llm_api_key, "[REDACTED]")
                 self._record_failure(
                     messages, model, purpose, channel, pages, attempt,
                     "HTTP %s %s" % (exc.code, detail),
                     time.monotonic() - started,
+                    streamed=streamed,
                 )
                 self.note("%s 调用失败(HTTP %s)%s" % (purpose, exc.code, (": " + detail) if detail else ""))
                 _LOG.warning(
-                    "chat channel=%s task=%s status=http_%s elapsed=%.1fs",
-                    channel, purpose, exc.code, time.monotonic() - started,
+                    "chat channel=%s task=%s status=http_%s stream=%s elapsed=%.1fs",
+                    channel, purpose, exc.code, streamed, time.monotonic() - started,
                 )
                 if exc.code in (401, 403, 404):
                     self._mark_failed(channel)
                     return None
+                if (
+                    stream_setting == "auto"
+                    and not streamed
+                    and not stream_switched
+                    and "stream" in detail.lower()
+                ):
+                    with self._lock:
+                        self._model_stream_required[model] = True
+                    streamed = True
+                    stream_switched = True
+                    self.note("%s 接口要求流式，已自动切换并记住模型 %s" % (purpose, model))
+                    continue
                 if exc.code == 429 or exc.code >= 500:
                     if attempt < retries:
                         time.sleep(min(8, 0.5 * (2 ** attempt)))
+                        attempt += 1
                         continue
                 with self._lock:
                     self._channel_errors[channel] += 1
-                    if self._channel_errors[channel] >= 3: self._mark_failed(channel)
+                    if self._channel_errors[channel] >= 3:
+                        self._mark_failed(channel)
                 return None
             except Exception as exc:
                 self._record_failure(
                     messages, model, purpose, channel, pages, attempt,
                     "%s: %s" % (type(exc).__name__, exc),
                     time.monotonic() - started,
+                    streamed=streamed,
                 )
                 self.note("%s 调用失败: %s" % (purpose, exc))
                 _LOG.exception(
-                    "chat channel=%s task=%s status=error elapsed=%.1fs",
-                    channel, purpose, time.monotonic() - started,
+                    "chat channel=%s task=%s status=error stream=%s elapsed=%.1fs",
+                    channel, purpose, streamed, time.monotonic() - started,
                 )
                 retryable = isinstance(exc, (TimeoutError, ConnectionError, socket.timeout, urllib.error.URLError))
                 if retryable and attempt < retries:
                     time.sleep(min(8, 0.5 * (2 ** attempt)))
+                    attempt += 1
                     continue
                 with self._lock:
                     self._channel_errors[channel] += 1
-                    if self._channel_errors[channel] >= 3: self._mark_failed(channel)
+                    if self._channel_errors[channel] >= 3:
+                        self._mark_failed(channel)
                 return None
 
-        try:
-            choices = data.get("choices") or []
-            message = choices[0].get("message") if choices else None
-            content = message.get("content") if isinstance(message, dict) else None
-            if isinstance(content, list):
-                content = "".join(
-                    part.get("text", "") if isinstance(part, dict) else str(part)
-                    for part in content
-                )
-            if not isinstance(content, str) or not content.strip():
-                self._record_failure(
-                    messages, model, purpose, channel, pages, attempt,
-                    "empty response", time.monotonic() - started,
-                )
-                self.note("%s 返回空内容" % purpose)
-                _LOG.warning(
-                    "chat channel=%s task=%s status=empty elapsed=%.1fs",
-                    channel, purpose, time.monotonic() - started,
-                )
-                return None
-            self._record_call(
-                messages, model, purpose, channel, pages, attempt, content,
-                data.get("usage"), elapsed=time.monotonic() - started,
-            )
-            _LOG.info("chat channel=%s task=%s status=ok elapsed=%.1fs", channel, purpose, time.monotonic() - started)
-            return content
-        except Exception as exc:
-            self._record_failure(
-                messages, model, purpose, channel, pages, attempt,
-                "response structure: %s" % exc, time.monotonic() - started,
-            )
-            self.note("%s 返回结构异常: %s" % (purpose, exc))
-            return None
+    def _should_stream(self, model: str, channel: str) -> bool:
+        setting = getattr(
+            self.config,
+            "vlm_stream" if channel == "vlm" else "llm_stream",
+            "auto",
+        )
+        if isinstance(setting, bool):
+            return setting
+        setting = str(setting).strip().lower()
+        if setting == "true":
+            return True
+        if setting == "false":
+            return False
+        if "omni" in (model or "").lower():
+            return True
+        with self._lock:
+            return bool(self._model_stream_required.get(model))
 
     def _mark_failed(self, channel: str) -> None:
         with self._lock:
@@ -271,7 +386,7 @@ class ModelGateway:
 
     def _record_call(
         self, messages, model, purpose, channel, pages, retries, response,
-        usage=None, error=None, parsed=None, elapsed=0.0,
+        usage=None, error=None, parsed=None, elapsed=0.0, streamed=False,
     ):
         safe_messages = json.loads(json.dumps(messages, ensure_ascii=False))
         for message in safe_messages:
@@ -293,6 +408,7 @@ class ModelGateway:
             ),
             "parsed": parsed if parsed is not None else (extract_json(response) is not None if response else False),
             "retries": retries,
+            "streamed": bool(streamed),
             "elapsed_seconds": round(elapsed, 3),
             "usage": usage,
         }
@@ -306,8 +422,30 @@ class ModelGateway:
         with self._lock:
             self.call_records.append(record)
 
-    def _record_failure(self, messages, model, purpose, channel, pages, retries, error, elapsed):
-        self._record_call(messages, model, purpose, channel, pages, retries, None, error=error, elapsed=elapsed)
+    def _record_failure(
+        self,
+        messages,
+        model,
+        purpose,
+        channel,
+        pages,
+        retries,
+        error,
+        elapsed,
+        streamed=False,
+    ):
+        self._record_call(
+            messages,
+            model,
+            purpose,
+            channel,
+            pages,
+            retries,
+            None,
+            error=error,
+            elapsed=elapsed,
+            streamed=streamed,
+        )
 
     @staticmethod
     def _pages_from_messages(messages: List[Dict[str, Any]]) -> List[int]:
@@ -499,8 +637,10 @@ class ModelGateway:
             return None
         prompt = (
             "你是目录结构抽取器。下面按顺序给出目录页图像。请抽取所有标题项，恢复层级关系。"
+            "请逐项读取标题右对齐的印刷页码；页码以图像中的实际数字为准。"
             "只输出 JSON：{\"items\":[{\"title\":\"标题\",\"level\":1,\"page\":6}]}。"
             "level 从 1 开始，1 为最高层；page 为目录中标注的页码，没有则填 null。"
+            "不要遗漏任何可辨认的页码。"
         )
         content: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
         for entry in images:
@@ -526,10 +666,12 @@ class ModelGateway:
         system = (
             "你是目录结构融合器。你会收到同一份目录的两份抽取结果：一份来自文本，一份来自页面图像。"
             "请融合为一份更完整、层级更合理的目录，补全缺失条目和页码，纠正 OCR/排版误差。"
+            "页码以图像结果为准；文本结果缺页码时必须使用图像结果的页码。"
         )
         user = (
             "文本抽取结果：\n%s\n\n图像抽取结果：\n%s\n\n"
             "只输出 JSON：{\"items\":[{\"title\":\"标题\",\"level\":1,\"page\":6}]}。"
+            "保留图像结果中的印刷页码，不要因为文本结果缺页码而输出 null。"
         ) % (
             json.dumps(text_result, ensure_ascii=False),
             json.dumps(image_result, ensure_ascii=False),

@@ -49,6 +49,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--llm-api-key", help="接口密钥")
     parser.add_argument("--llm-model", help="语言模型名")
     parser.add_argument("--vlm-model", help="视觉语言模型名")
+    parser.add_argument(
+        "--llm-stream",
+        choices=["auto", "true", "false"],
+        help="LLM 流式策略（auto/true/false）",
+    )
+    parser.add_argument(
+        "--vlm-stream",
+        choices=["auto", "true", "false"],
+        help="VLM 流式策略（auto/true/false）",
+    )
     parser.add_argument("--embedding-model", help="Embedding 模型名")
     parser.add_argument("--embedding-batch-size", type=int, help="单次 Embedding 最大文本数")
     parser.add_argument("--no-llm", dest="enable_llm", action="store_false", default=None)

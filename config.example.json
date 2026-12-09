@@ -18,6 +18,8 @@
   "embedding_batch_size": 25,
   "llm_timeout": 90.0,
   "llm_temperature": 0.0,
+  "llm_stream": "auto",
+  "vlm_stream": "auto",
   "enable_llm": true,
   "enable_vlm": true,
   "enable_embeddings": true,
