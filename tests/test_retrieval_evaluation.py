@@ -379,9 +379,40 @@ class MetricsTest(unittest.TestCase):
         self.assertLessEqual(bootstrap["ci95"][0], 0)
         self.assertGreaterEqual(bootstrap["ci95"][1], 0)
         report = {
-            "datasets": [{"has_unreviewed": True}],
-            "main": [],
-            "significance": [],
+            "datasets": [{"has_unreviewed": True, "questions": 2}],
+            "main": [
+                {
+                    "name": "sqlite:hybrid",
+                    "section": {
+                        "recall@1": 0.5,
+                        "recall@3": 0.5,
+                        "recall@5": 0.5,
+                        "recall@10": 0.5,
+                    },
+                    "page": {"recall@1": 0.5, "recall@3": 0.5},
+                    "block": {"recall@1": 0.5, "recall@3": 0.5},
+                    "mrr@10": 0.5,
+                    "ndcg@3": 0.5,
+                    "near_miss@3": 0.5,
+                }
+            ],
+            "by_book": {
+                "sqlite:hybrid": {
+                    "book": aggregate,
+                }
+            },
+            "significance": [
+                {
+                    "backend": "sqlite",
+                    "comparison": "hybrid vs bm25",
+                    "metric": "recall@3",
+                    "diff": 0.0,
+                    "ci95": [0.0, 0.0],
+                    "left_only": 0,
+                    "right_only": 0,
+                    "significant": False,
+                }
+            ],
             "groups": {},
             "ablations": {},
             "backend_equivalence": {},
@@ -391,11 +422,26 @@ class MetricsTest(unittest.TestCase):
                 "embedding_tokens": 0,
                 "elapsed_seconds": 0.1,
             },
-            "latency": {"p50_ms": 1, "p95_ms": 2},
+            "latency": {
+                "p50_ms": 1,
+                "p95_ms": 2,
+                "by_run": {"sqlite:hybrid": {"p50_ms": 1, "p95_ms": 2}},
+            },
         }
         markdown = render_retrieval_report(report)
-        for heading in ("摘要结论", "主表", "显著性", "后端对等性", "成本与耗时"):
+        for heading in (
+            "摘要结论",
+            "主表",
+            "分书结果",
+            "显著性",
+            "后端对等性",
+            "成本与耗时",
+        ):
             self.assertIn(heading, markdown)
+        for heading in ("### 节命中", "### 页命中", "### 严格块命中"):
+            self.assertIn(heading, markdown)
+        self.assertIn("差异不显著", markdown)
+        self.assertIn("sqlite:hybrid", markdown)
 
     def test_rejected_questions_are_excluded(self):
         dataset = {
