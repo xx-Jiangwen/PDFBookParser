@@ -241,6 +241,36 @@ class DatasetGenerationTest(unittest.TestCase):
             self.assertEqual(second["stats"]["cache_hits"], 2)
             self.assertGreater(first_calls, 0)
 
+    def test_sampling_eligibility_excludes_short_and_table_chunks(self):
+        backend = FakeBackend()
+        backend.chunks["book:2"].extend(
+            [
+                {
+                    "chunk_id": "book:2:short",
+                    "node_id": "book:2",
+                    "text": "太短",
+                    "char_count": 2,
+                    "block_types": ["paragraph"],
+                    "page_start": 3,
+                    "page_end": 3,
+                },
+                {
+                    "chunk_id": "book:2:table",
+                    "node_id": "book:2",
+                    "text": "表格" * 100,
+                    "char_count": 200,
+                    "block_types": ["table"],
+                    "page_start": 4,
+                    "page_end": 4,
+                },
+            ]
+        )
+        _chunks, eligible = collect_book_chunks(backend, "book")
+        self.assertEqual(
+            [item["chunk_id"] for item in eligible],
+            ["book:2:0"],
+        )
+
     def test_failed_generation_is_not_reused_from_cache(self):
         class BrokenGateway(FakeGenerationGateway):
             def _chat_json(self, messages, model, purpose, **kwargs):
