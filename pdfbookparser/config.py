@@ -49,6 +49,11 @@ _ENV_MAP = {
     "PDFBP_LLM_BASE_URL": ("llm_base_url", str),
     "PDFBP_LLM_API_KEY": ("llm_api_key", str),
     "PDFBP_MINERU_API_TOKEN": ("mineru_api_token", str),
+    "PDFBP_MINERU_BACKEND": ("mineru_backend", str),
+    "PDFBP_MINERU_LOCAL_URL": ("mineru_local_url", str),
+    "PDFBP_MINERU_TIER": ("mineru_tier", str),
+    "PDFBP_MINERU_PAGE_RANGE": ("mineru_page_range", str),
+    "PDFBP_MINERU_TIMEOUT": ("mineru_timeout", _as_float),
     "PDFBP_LLM_MODEL": ("llm_model", str),
     "PDFBP_VLM_MODEL": ("vlm_model", str),
     "PDFBP_EMBEDDING_MODEL": ("embedding_model", str),
@@ -113,6 +118,12 @@ class Config:
         llm_api_key: 接口密钥；为空则自动降级。
         llm_model: 语言模型名，用于页面分类、目录抽取、目录融合。
         vlm_model: 视觉语言模型名，用于页面分类与目录图像抽取。
+        mineru_api_token: 官方 MinerU 云端 Token；本地模式不需要。
+        mineru_backend: MinerU 来源，``auto`` / ``local`` / ``cloud``。
+        mineru_local_url: 自部署 MinerU API 根地址。
+        mineru_tier: 自部署 MinerU 解析档位。
+        mineru_page_range: 可选 1 基页码范围。
+        mineru_timeout: MinerU 任务轮询超时。
         embedding_model: Embedding 模型名，用于语义相似度；为空时使用字符 n-gram 降级。
         embedding_batch_size: 单次 Embedding 请求的最大文本数，默认 25。
         llm_timeout: 单次模型调用超时（秒）。
@@ -162,6 +173,11 @@ class Config:
     llm_base_url: str = ""
     llm_api_key: str = ""
     mineru_api_token: str = ""
+    mineru_backend: str = "auto"
+    mineru_local_url: str = ""
+    mineru_tier: str = "standard"
+    mineru_page_range: str = ""
+    mineru_timeout: float = 1800.0
     llm_model: str = ""
     vlm_model: str = ""
     embedding_model: str = ""
@@ -287,6 +303,17 @@ class Config:
         if self.toc_continuity_gap < 0:
             self.toc_continuity_gap = 0
         self.gap_fill_recurring_min = max(1, int(self.gap_fill_recurring_min))
+        self.mineru_backend = (
+            self.mineru_backend or "auto"
+        ).strip().lower()
+        if self.mineru_backend not in {"auto", "local", "cloud"}:
+            raise ValueError("mineru_backend 必须是 auto、local 或 cloud")
+        self.mineru_local_url = (self.mineru_local_url or "").rstrip("/")
+        self.mineru_tier = (self.mineru_tier or "standard").strip().lower()
+        if self.mineru_tier not in {"flash", "basic", "standard", "advanced"}:
+            raise ValueError("mineru_tier 必须是 flash、basic、standard 或 advanced")
+        self.mineru_page_range = (self.mineru_page_range or "").strip()
+        self.mineru_timeout = max(1.0, float(self.mineru_timeout))
         self.es_url = (self.es_url or "http://127.0.0.1:9200").rstrip("/")
         self.es_index_prefix = (
             self.es_index_prefix or "pdfbp"

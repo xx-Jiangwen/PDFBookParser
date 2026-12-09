@@ -14,10 +14,16 @@ TYPE_LIST = "list"
 TYPE_EQUATION = "equation"
 TYPE_PAGE_HEADER = "page_header"
 TYPE_PAGE_FOOTER = "page_footer"
+TYPE_PAGE_FOOTNOTE = "page_footnote"
 TYPE_PAGE_NUMBER = "page_number"
 TYPE_OTHER = "other"
 
-NOISE_TYPES = {TYPE_PAGE_HEADER, TYPE_PAGE_FOOTER, TYPE_PAGE_NUMBER}
+NOISE_TYPES = {
+    TYPE_PAGE_HEADER,
+    TYPE_PAGE_FOOTER,
+    TYPE_PAGE_FOOTNOTE,
+    TYPE_PAGE_NUMBER,
+}
 
 # 目录页 / 非目录页
 PAGE_TOC = "toc"

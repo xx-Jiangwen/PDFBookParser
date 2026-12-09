@@ -34,11 +34,8 @@ import re
 import tempfile
 import time
 import traceback
-import urllib.error
-import urllib.request
 import uuid
 import zipfile
-from io import BytesIO
 import webbrowser
 from dataclasses import replace
 from email import policy
@@ -52,6 +49,11 @@ from urllib.parse import parse_qs, unquote, urlparse
 from .config import Config
 from .llm import ModelGateway
 from .mineru import detect_format
+from .mineru_client import (
+    MineruUnavailable,
+    mineru_configured,
+    parse_pdf_with_mineru,
+)
 from .pipeline import parse_pdf_book
 from .retrieval.backend import create_backend, select_backend
 from .retrieval.search import get_toc, list_books, read_section, search
@@ -78,139 +80,18 @@ _ARTIFACT_FILES = {
     "summary.md",
 }
 _MAX_UPLOAD_BYTES = 200 * 1024 * 1024
-_MINERU_API = "https://mineru.net/api/v4"
 _JOB_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdfbp-parse")
 _JOBS: Dict[str, Future] = {}
 _JOBS_LOCK = Lock()
 _LOG = logging.getLogger("pdfbookparser.server")
 
 
-class _MinerUUploadRequest(urllib.request.Request):
-    """保持 MinerU 文档示例的原始 PUT 行为，不自动附加表单 Content-Type。"""
-
-    def has_header(self, header_name: str) -> bool:
-        if header_name.lower() == "content-type":
-            return True
-        return super().has_header(header_name)
-
-
-def _mineru_request(path: str, token: str, *, method: str = "GET", payload: Any = None) -> Dict[str, Any]:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-    request = urllib.request.Request(
-        _MINERU_API + path,
-        data=body,
-        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
-        method=method,
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            result = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError("MinerU API 请求失败（HTTP %s）。" % exc.code) from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise RuntimeError("无法连接 MinerU API，请检查网络后重试。") from exc
-    if not isinstance(result, dict) or result.get("code") != 0:
-        message = result.get("msg", "未知错误") if isinstance(result, dict) else "响应格式错误"
-        raise RuntimeError("MinerU API 返回错误：%s" % message)
-    return result
-
-
 def _select_v2_content_list(archive: zipfile.ZipFile) -> Any:
-    """从 MinerU ZIP 中优先选择 v2 文件，并校验内容确实是分页结构。"""
-    archive_names = archive.namelist()
-    names = [name for name in archive_names if name.endswith("_content_list_v2.json")]
-    names += [
-        name for name in archive_names
-        if name.endswith("_content_list.json") and name not in names
-    ]
-    if not names:
-        raise RuntimeError("MinerU 结果压缩包中没有 content_list JSON。")
-    for name in names:
-        try:
-            content = json.loads(archive.read(name).decode("utf-8-sig"))
-        except (UnicodeDecodeError, ValueError):
-            continue
-        if detect_format(content) == "v2":
-            _LOG.info("MinerU ZIP selected v2 content_list=%s", name)
-            return content
-    raise RuntimeError(
-        "MinerU 结果压缩包中没有 MinerU v2 分页格式的 content_list JSON；"
-        "请确认 ZIP 中包含 *_content_list_v2.json。"
-    )
+    """Compatibility wrapper used by the existing ZIP tests."""
+    from .mineru_client import select_cloud_content
 
+    return select_cloud_content(archive)
 
-def _mineru_parse_pdf(pdf_path: str, pdf_name: str, token: str) -> Any:
-    """上传本地 PDF 至 MinerU，轮询并返回 ZIP 中的 content_list JSON。"""
-    request_result = _mineru_request(
-        "/file-urls/batch",
-        token,
-        method="POST",
-        payload={
-            "files": [{"name": pdf_name, "data_id": uuid.uuid4().hex}],
-            "model_version": os.environ.get("PDFBP_MINERU_MODEL_VERSION", "vlm"),
-        },
-    )
-    data = request_result.get("data") or {}
-    batch_id = data.get("batch_id")
-    urls = data.get("file_urls") or []
-    if not batch_id or not urls:
-        raise RuntimeError("MinerU 未返回上传地址或批次编号。")
-
-    with open(pdf_path, "rb") as source:
-        upload_body = source.read()
-    upload_request = _MinerUUploadRequest(urls[0], data=upload_body, method="PUT")
-    try:
-        with urllib.request.urlopen(upload_request, timeout=120) as response:
-            if response.status < 200 or response.status >= 300:
-                raise RuntimeError("PDF 上传 MinerU 失败（HTTP %s）。" % response.status)
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError("PDF 上传 MinerU 失败（HTTP %s）。" % exc.code) from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise RuntimeError("PDF 上传 MinerU 失败，请检查网络后重试。") from exc
-
-    deadline = time.monotonic() + 20 * 60
-    result: Optional[Dict[str, Any]] = None
-    last_progress: Optional[Tuple[str, Optional[int], Optional[int]]] = None
-    while time.monotonic() < deadline:
-        poll = _mineru_request("/extract-results/batch/" + str(batch_id), token)
-        rows = (poll.get("data") or {}).get("extract_result") or []
-        if isinstance(rows, dict):
-            rows = [rows]
-        result = next((row for row in rows if row.get("file_name") == pdf_name), None)
-        if result is None and rows:
-            result = rows[0]
-        if result and result.get("state") == "done":
-            _LOG.info("MinerU task completed file=%s", pdf_name)
-            break
-        if result and result.get("state") == "failed":
-            _LOG.error("MinerU task failed file=%s", pdf_name)
-            raise RuntimeError("MinerU 解析失败：%s" % (result.get("err_msg") or "未知错误"))
-        if result:
-            progress = result.get("extract_progress") or {}
-            current_progress = (
-                str(result.get("state") or "unknown"),
-                progress.get("extracted_pages"),
-                progress.get("total_pages"),
-            )
-            if current_progress != last_progress:
-                _LOG.info(
-                    "MinerU task state=%s pages=%s/%s",
-                    current_progress[0], current_progress[1] or "?", current_progress[2] or "?",
-                )
-                last_progress = current_progress
-        time.sleep(3)
-    else:
-        raise RuntimeError("等待 MinerU 解析超时，请稍后重试。")
-
-    zip_url = (result or {}).get("full_zip_url")
-    if not zip_url:
-        raise RuntimeError("MinerU 解析完成，但没有返回结果压缩包。")
-    try:
-        with urllib.request.urlopen(zip_url, timeout=120) as response:
-            archive = zipfile.ZipFile(BytesIO(response.read()))
-    except (urllib.error.URLError, zipfile.BadZipFile) as exc:
-        raise RuntimeError("下载或读取 MinerU 结果失败，请稍后重试。") from exc
-    return _select_v2_content_list(archive)
 
 _STATIC_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -281,13 +162,31 @@ def _result_cache_key(pdf_sha256: str, config: Config) -> str:
     return hashlib.sha256(material).hexdigest()
 
 
-def _mineru_intermediate_cache_key(pdf_sha256: str) -> str:
+def _mineru_intermediate_cache_key(
+    pdf_sha256: str,
+    config: Optional[Config] = None,
+) -> str:
     model_version = os.environ.get("PDFBP_MINERU_MODEL_VERSION", "vlm")
-    return hashlib.sha256((pdf_sha256 + ":" + model_version).encode("utf-8")).hexdigest()
+    provider = {
+        "backend": config.mineru_backend if config is not None else "auto",
+        "local_url": config.mineru_local_url if config is not None else "",
+        "tier": config.mineru_tier if config is not None else "standard",
+        "page_range": config.mineru_page_range if config is not None else "",
+        "model_version": model_version,
+    }
+    return hashlib.sha256(
+        (
+            pdf_sha256 + ":" + json.dumps(provider, sort_keys=True)
+        ).encode("utf-8")
+    ).hexdigest()
 
 
-def _read_mineru_cache(pdf_sha256: str, cache_dir: Optional[str] = None) -> Optional[Any]:
-    key = _mineru_intermediate_cache_key(pdf_sha256)
+def _read_mineru_cache(
+    pdf_sha256: str,
+    cache_dir: Optional[str] = None,
+    config: Optional[Config] = None,
+) -> Optional[Any]:
+    key = _mineru_intermediate_cache_key(pdf_sha256, config)
     path = os.path.join(_cache_root(cache_dir), "mineru-v2", key + ".json")
     try:
         with open(path, "r", encoding="utf-8") as source:
@@ -314,10 +213,15 @@ def _write_json_cache(path: str, data: Any) -> None:
             pass
 
 
-def _store_mineru_cache(pdf_sha256: str, data: Any, cache_dir: Optional[str] = None) -> None:
+def _store_mineru_cache(
+    pdf_sha256: str,
+    data: Any,
+    cache_dir: Optional[str] = None,
+    config: Optional[Config] = None,
+) -> None:
     if detect_format(data) != "v2":
         raise ValueError("只允许把 MinerU v2 content_list 写入缓存。")
-    key = _mineru_intermediate_cache_key(pdf_sha256)
+    key = _mineru_intermediate_cache_key(pdf_sha256, config)
     path = os.path.join(_cache_root(cache_dir), "mineru-v2", key + ".json")
     _write_json_cache(path, data)
     _LOG.info("stored MinerU v2 cache key=%s", key[:12])
@@ -853,7 +757,11 @@ def _parse_uploads(
                 )
             _LOG.info("structured-result cache miss pdf_sha256=%s key=%s", pdf_sha256[:12], final_key[:12])
 
-            cached_content = _read_mineru_cache(pdf_sha256, cache_dir)
+            cached_content = _read_mineru_cache(
+                pdf_sha256,
+                cache_dir,
+                base_config,
+            )
             if cached_content is not None:
                 _LOG.info("MinerU intermediate cache hit pdf_sha256=%s", pdf_sha256[:12])
                 document = process_content(cached_content, (pdf_name or "upload.pdf") + "_content_list_v2.json", "mineru_cache")
@@ -870,30 +778,57 @@ def _parse_uploads(
                     raise RuntimeError("本机 MinerU 缓存 JSON 无法读取。") from exc
                 if detect_format(content) == "v2":
                     try:
-                        _store_mineru_cache(pdf_sha256, content, cache_dir)
+                        _store_mineru_cache(
+                            pdf_sha256,
+                            content,
+                            cache_dir,
+                            base_config,
+                        )
                     except OSError:
                         _LOG.exception("could not persist local MinerU artifact cache")
                     document = process_content(content, os.path.basename(json_path), "mineru_artifact")
                     return save_final(document), "mineru_artifact"
                 _LOG.warning("ignoring local MinerU artifact with non-v2 format file=%s", json_path)
 
-        if force_mineru and not base_config.mineru_api_token:
+        if force_mineru and not mineru_configured(base_config):
             raise ValueError(
-                "强制重新解析需要 MinerU API Token；请在 config.local.json 配置 mineru_api_token 并重启服务。"
+                "强制重新解析需要本地 MinerU 地址或云端 API Token；"
+                "请配置 mineru_local_url 或 mineru_api_token 后重启服务。"
             )
 
-        if base_config.mineru_api_token:
-            content = _mineru_parse_pdf(
-                pdf_path, pdf_name or "upload.pdf", base_config.mineru_api_token
+        if mineru_configured(base_config):
+            content, provider_info = parse_pdf_with_mineru(
+                pdf_path,
+                pdf_name or "upload.pdf",
+                base_config,
             )
             try:
-                _store_mineru_cache(pdf_sha256, content, cache_dir)
+                _store_mineru_cache(
+                    pdf_sha256,
+                    content,
+                    cache_dir,
+                    base_config,
+                )
             except OSError:
                 _LOG.exception("could not persist MinerU API cache pdf_sha256=%s", pdf_sha256[:12])
-            document = process_content(content, (pdf_name or "upload.pdf") + "_content_list_v2.json", "mineru_api")
-            return save_final(document), "mineru_api"
+            provider = provider_info.get("provider")
+            source = "mineru_local" if provider == "local" else "mineru_api"
+            _LOG.info(
+                "MinerU provider=%s task=%s",
+                provider,
+                provider_info.get("task_id") or provider_info.get("batch_id"),
+            )
+            document = process_content(
+                content,
+                (pdf_name or "upload.pdf") + "_content_list_v2.json",
+                source,
+            )
+            return save_final(document), source
 
-        raise ValueError("未配置 MinerU API，也未找到 v2 解析产物；纯 PDF 文本降级已关闭，请配置 PDFBP_MINERU_API_TOKEN。")
+        raise ValueError(
+            "未配置本地/云端 MinerU，也未找到 v2 解析产物；"
+            "请配置 mineru_local_url 或 PDFBP_MINERU_API_TOKEN。"
+        )
 
 
 # ------------------------------------------------------------------ HTTP 服务
@@ -968,6 +903,9 @@ class _Handler(BaseHTTPRequestHandler):
                             config.llm_base_url and config.llm_api_key
                         ),
                         "mineru_api_configured": bool(config.mineru_api_token),
+                        "mineru_backend": config.mineru_backend,
+                        "mineru_local_url": config.mineru_local_url,
+                        "mineru_configured": mineru_configured(config),
                     },
                 )
             elif path.startswith("/api/jobs/"):
@@ -1588,6 +1526,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="MinerU 产物目录，默认读取 ~/MinerU 或 PDFBP_MINERU_DIR",
     )
     parser.add_argument(
+        "--mineru-backend",
+        choices=["auto", "local", "cloud"],
+        default=None,
+        help="MinerU 来源；auto 优先本地，探测失败后使用云端",
+    )
+    parser.add_argument("--mineru-local-url", help="Windows/局域网 MinerU API 根地址")
+    parser.add_argument(
+        "--mineru-tier",
+        choices=["flash", "basic", "standard", "advanced"],
+    )
+    parser.add_argument("--mineru-page-range", help="MinerU 页码范围，例如 1-5")
+    parser.add_argument("--mineru-timeout", type=float)
+    parser.add_argument(
         "--artifacts-root",
         action="append",
         default=[],
@@ -1633,6 +1584,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "es_analyzer": args.es_analyzer,
             "es_use_proxy": args.es_use_proxy,
             "es_timeout": args.es_timeout,
+            "mineru_backend": args.mineru_backend,
+            "mineru_local_url": args.mineru_local_url,
+            "mineru_tier": args.mineru_tier,
+            "mineru_page_range": args.mineru_page_range,
+            "mineru_timeout": args.mineru_timeout,
         },
     )
     base_config.offline = not args.online

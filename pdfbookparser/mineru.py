@@ -24,6 +24,7 @@ from .models import (
     TYPE_LIST,
     TYPE_OTHER,
     TYPE_PAGE_FOOTER,
+    TYPE_PAGE_FOOTNOTE,
     TYPE_PAGE_HEADER,
     TYPE_PAGE_NUMBER,
     TYPE_PARAGRAPH,
@@ -35,19 +36,24 @@ from .models import (
 
 _TYPE_MAP = {
     "title": TYPE_TITLE,
+    "doc_title": TYPE_TITLE,
+    "paragraph_title": TYPE_TITLE,
     "paragraph": TYPE_PARAGRAPH,
     "text": TYPE_PARAGRAPH,
+    "index": TYPE_PARAGRAPH,
     "page_header": TYPE_PAGE_HEADER,
     "header": TYPE_PAGE_HEADER,
     "page_footer": TYPE_PAGE_FOOTER,
     "footer": TYPE_PAGE_FOOTER,
     "page_number": TYPE_PAGE_NUMBER,
+    "page_footnote": TYPE_PAGE_FOOTNOTE,
     "table": TYPE_TABLE,
     "image": TYPE_IMAGE,
     "figure": TYPE_IMAGE,
     "list": TYPE_LIST,
     "equation": TYPE_EQUATION,
     "interline_equation": TYPE_EQUATION,
+    "equation_interline": TYPE_EQUATION,
 }
 
 _CONTENT_KEYS = (

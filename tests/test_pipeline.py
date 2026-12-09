@@ -931,6 +931,41 @@ class UploadValidationTest(unittest.TestCase):
 
 
 class AutomaticCacheTest(unittest.TestCase):
+    def test_local_mineru_provider_is_reported(self):
+        from pdfbookparser.server import _parse_uploads
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Config(
+                offline=True,
+                mineru_backend="local",
+                mineru_local_url="http://192.168.1.2:8000",
+            )
+            document = {
+                "title": "本地 MinerU",
+                "children": [],
+                "page_count": 1,
+                "section_map": [],
+                "match_table": [],
+                "metadata": {},
+            }
+            with patch(
+                "pdfbookparser.server.parse_pdf_with_mineru",
+                return_value=(
+                    _v2_fixture(),
+                    {"provider": "local", "task_id": "local-task"},
+                ),
+            ), patch(
+                "pdfbookparser.server._run_pipeline",
+                return_value=document,
+            ):
+                _, source = _parse_uploads(
+                    [("local.pdf", b"%PDF-local-provider")],
+                    config,
+                    None,
+                    cache_dir=tmp,
+                )
+            self.assertEqual(source, "mineru_local")
+
     def test_same_pdf_reuses_full_result_and_new_pdf_misses(self):
         from pdfbookparser.server import _parse_uploads
 
@@ -951,7 +986,10 @@ class AutomaticCacheTest(unittest.TestCase):
                     "metadata": {},
                 }
 
-            with patch("pdfbookparser.server._mineru_parse_pdf", return_value=_v2_fixture()) as cloud, patch(
+            with patch(
+                "pdfbookparser.server.parse_pdf_with_mineru",
+                return_value=(_v2_fixture(), {"provider": "cloud"}),
+            ) as cloud, patch(
                 "pdfbookparser.server._run_pipeline", side_effect=fake_pipeline
             ):
                 first, first_source = _parse_uploads(
