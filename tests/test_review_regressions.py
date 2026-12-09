@@ -5,10 +5,11 @@ import os
 import tempfile
 import unittest
 import urllib.error
+from io import BytesIO
 from unittest.mock import patch
 
 from pdfbookparser.config import Config
-from pdfbookparser.llm import ModelGateway
+from pdfbookparser.llm import ModelGateway, _parse_sse_stream
 from pdfbookparser.matcher import TitleMatcher
 from pdfbookparser.models import Block, PAGE_NON_TOC, PAGE_TOC, PageData, TocItem
 from pdfbookparser.page_classifier import PageClassifier
@@ -205,6 +206,57 @@ class TocChunkTests(unittest.TestCase):
         self.assertEqual(titles.count("习题"), 2)
         self.assertEqual(len(meta["deduplicated"]), 1)
 
+    def test_vlm_pages_fill_same_titles_in_order(self):
+        from pdfbookparser.toc import _fill_pages_from_image
+
+        items = [
+            TocItem("同名小节", 1),
+            TocItem("同名小节", 1),
+            TocItem("另一节", 1),
+        ]
+        images = [
+            TocItem("同名小节", 1, page_no=10, source="vlm"),
+            TocItem("同名小节", 1, page_no=11, source="vlm"),
+            TocItem("另一节", 1, page_no=20, source="vlm"),
+        ]
+        _fill_pages_from_image(items, images)
+        self.assertEqual([item.page_no for item in items], [10, 11, 20])
+        self.assertEqual(
+            [item.page_source for item in items],
+            ["image", "image", "image"],
+        )
+
+    def test_toc_chunk_records_vlm_page_source(self):
+        gateway = FakeGateway()
+        gateway.llm_available = True
+        gateway.vlm_available = True
+        gateway.extract_toc_text = lambda text, context=None, pages=None: {
+            "items": [{"title": "第一章 绪论", "level": 1, "page": None}]
+        }
+        gateway.extract_toc_images = lambda images: {
+            "items": [{"title": "第一章 绪论", "level": 1, "page": 6}]
+        }
+        gateway.merge_toc = lambda text, images, pages=None: {
+            "items": [{"title": "第一章 绪论", "level": 1, "page": None}]
+        }
+        config = Config(
+            llm_base_url="x",
+            llm_api_key="x",
+            llm_model="x",
+            vlm_model="vision",
+            toc_chunk_pages=1,
+        )
+        items, _, meta = TocBuilder(config, gateway, FakeRenderer()).build(
+            _pages(["第一章 绪论 ...."]),
+            [0],
+        )
+        self.assertEqual(items[0].page_no, 6)
+        self.assertEqual(items[0].page_source, "image")
+        self.assertEqual(
+            meta["chunks"][0]["page_sources"],
+            {"text": 0, "image": 1, "missing": 0},
+        )
+
     def test_matcher_exposes_top_three_scores_without_changing_matches(self):
         pages = [PageData(3, [
             Block(3, 0, "title", "Approximate heading"),
@@ -257,6 +309,53 @@ class RetryAndBreakerTests(unittest.TestCase):
             for _ in range(3):
                 gateway._chat([], "test", "test")
         self.assertFalse(gateway.llm_available)
+
+    def test_sse_parser_concatenates_chunks_and_keeps_final_usage(self):
+        lines = [
+            b": keep-alive",
+            b'data: {"choices":[{"delta":{"content":"{\\"items\\":"}}]}',
+            b"data: not-json",
+            b'data: {"choices":[{"delta":{}}]}',
+            b'data: {"choices":[{"delta":{"content":"[]}"}}]}',
+            b'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}',
+            b"data: [DONE]",
+        ]
+        content, usage = _parse_sse_stream(lines)
+        self.assertEqual(content, '{"items":[]}')
+        self.assertEqual(usage["total_tokens"], 5)
+
+    def test_auto_stream_selects_omni_and_learns_stream_requirement(self):
+        gateway = self._gateway()
+        self.assertTrue(gateway._should_stream("qwen3.8-omni-flash", "vlm"))
+        self.assertFalse(gateway._should_stream("regular-chat", "llm"))
+
+        error_body = BytesIO(b'{"error":"this model only supports stream output"}')
+        error = urllib.error.HTTPError(
+            "url",
+            400,
+            "stream required",
+            {},
+            error_body,
+        )
+        with patch.object(gateway, "_post", side_effect=error), patch.object(
+            gateway,
+            "_post_stream",
+            return_value=('{"ok": true}', {"total_tokens": 7}),
+        ):
+            result = gateway._chat([], "regular-chat", "stream fallback")
+        self.assertEqual(result, '{"ok": true}')
+        self.assertTrue(gateway._should_stream("regular-chat", "llm"))
+        self.assertEqual(
+            [record["streamed"] for record in gateway.call_records],
+            [False, True],
+        )
+
+    def test_config_stream_modes_accept_bool_and_text(self):
+        self.assertEqual(Config(llm_stream=True).normalize(), None)
+        config = Config(llm_stream="AUTO", vlm_stream="false")
+        config.normalize()
+        self.assertEqual(config.llm_stream, "auto")
+        self.assertEqual(config.vlm_stream, "false")
 
 
 class ArtifactRedactionTests(unittest.TestCase):

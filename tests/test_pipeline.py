@@ -24,7 +24,11 @@ from pdfbookparser.models import (
     TocNode,
 )
 from pdfbookparser.page_classifier import fuse_toc_pages, heuristic_page_score
-from pdfbookparser.pipeline import _refine_item_levels, parse_pdf_book
+from pdfbookparser.pipeline import (
+    _page_offset_diagnostics,
+    _refine_item_levels,
+    parse_pdf_book,
+)
 from pdfbookparser.toc import _infer_level, numbering_level, parse_toc_text
 
 
@@ -416,6 +420,35 @@ class TocTextTest(unittest.TestCase):
         self.assertEqual([item.level for item in items], [2, 1, 1, 2, 2])
         self.assertEqual([change["title"] for change in changes], ["荆轲", "郭舍人"])
         self.assertTrue(all(change["reason"] for change in changes))
+
+    def test_page_offset_diagnostics_reports_coverage_median_and_outliers(self):
+        items = [
+            TocItem("第一章", 1, page_no=3),
+            TocItem("第二章", 1, page_no=9),
+            TocItem("第三章", 1, page_no=15),
+            TocItem("无页码", 1),
+        ]
+        sections = [
+            ContentSection(
+                "正文%d" % index,
+                1,
+                page_idx,
+                Block(page_idx, 0, "title", "正文%d" % index),
+            )
+            for index, page_idx in enumerate([8, 14, 24])
+        ]
+        matches = [
+            HeadingMatch(0, 0, 1.0, "strong"),
+            HeadingMatch(1, 1, 1.0, "strong"),
+            HeadingMatch(2, 2, 1.0, "strong"),
+        ]
+        diagnostics = _page_offset_diagnostics(items, matches, sections)
+        self.assertEqual(diagnostics["with_page_no"], 3)
+        self.assertEqual(diagnostics["coverage"], 0.75)
+        self.assertEqual(diagnostics["median"], 6.0)
+        self.assertEqual(diagnostics["distribution"], {"6": 2, "10": 1})
+        self.assertEqual(diagnostics["outlier_count"], 1)
+        self.assertEqual(diagnostics["outliers"][0]["title"], "第三章")
 
 
 class MatchingTest(unittest.TestCase):

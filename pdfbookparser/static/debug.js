@@ -188,10 +188,12 @@
     const summary = get(state.current, "summary.md");
     if (!run && !summary) return noData(view, "00_run.json / summary.md");
     const tocPages = classification && classification.scan && classification.scan.toc_pdf_pages;
+    const pageOffset = match && match.stats && match.stats.page_offset;
     metricCards(view, [
       ["目录页（PDF 页）", tocPages ? tocPages.map((page) => "第 " + page + " 页").join("、") : "—"],
       ["目录条目", tree && tree.items ? tree.items.length : "—"],
       ["匹配条目", match && match.stats ? match.stats.matched_count : "—"],
+      ["页码覆盖", pageOffset ? pageOffset.with_page_no + " / " + pageOffset.total_items + "（" + (Number(pageOffset.coverage || 0) * 100).toFixed(1) + "%）" : "—"],
       ["强 / 弱 / 未匹配", match && match.stats ? [match.stats.strong_count, match.stats.weak_count, match.stats.unmatched_catalog_count].join(" / ") : "—"],
     ]);
     if (summary) {
@@ -291,6 +293,8 @@
       const section = append(view, "section", "chunk-section");
       append(section, "h2", "", "块 " + (index + 1) + " · PDF 第 " + pages[0] + "–" + pages[pages.length - 1] + " 页");
       append(section, "p", "muted", "前文上下文：" + jsonText(chunk.context || []));
+      const pageSources = chunk.page_sources || {};
+      append(section, "p", "muted", "页码来源：文本 " + (pageSources.text || 0) + " · 图像 " + (pageSources.image || 0) + " · 缺失 " + (pageSources.missing || 0));
       const sources = [
         ["LLM", chunk.text_items || []], ["VLM", chunk.vlm_items || []],
         ["规则", chunk.fallback_items || []], ["融合", chunk.merged_items || []],
@@ -360,32 +364,44 @@
     });
     select.value = state.matchFilter;
     select.addEventListener("change", () => { state.matchFilter = select.value; renderActiveTab(); });
-    const rows = table(view, ["目录项", "正文标题", "类型", "Fused", "Semantic", "Text", "正文 PDF 页"]);
+    const rows = table(view, ["目录项", "印刷页", "正文标题", "类型", "Fused", "Semantic", "Text", "正文 PDF 页", "偏移"]);
     const matches = new Map((data.matches || []).map((match) => [match.toc_index, match]));
     const candidates = data.unmatched_candidates || {};
+    const pageOffset = data.stats && data.stats.page_offset || {};
+    const outliers = new Set((pageOffset.outliers || []).map((item) => item.toc_index));
     (data.toc_titles || []).forEach((title, index) => {
       const match = matches.get(index);
       const kind = match ? match.kind : "none";
       if (state.matchFilter === "weak" && kind !== "weak") return;
       if (state.matchFilter === "none" && kind !== "none") return;
-      const row = append(rows, "tr", kind === "weak" ? "weak" : (kind === "none" ? "unmatched" : ""));
+      const rowClass = [
+        kind === "weak" ? "weak" : (kind === "none" ? "unmatched" : ""),
+        outliers.has(index) ? "page-offset-outlier" : "",
+      ].filter(Boolean).join(" ");
+      const row = append(rows, "tr", rowClass);
       append(row, "td", "", title);
+      append(row, "td", "", match && match.toc_page_no != null ? match.toc_page_no : "—");
       append(row, "td", "", match ? match.content_title : "未匹配（点此查看候选）");
       append(row, "td", "", kind === "strong" ? "✅ 强匹配" : (kind === "weak" ? "⚠️ 弱匹配" : "❌ 未匹配"));
       ["score", "semantic", "text"].forEach((field) => renderScore(append(row, "td", "score"), match ? match[field] : 0));
       const page = append(row, "td", "");
       if (match && match.content_pdf_page != null) addPageButton(page, match.content_pdf_page);
       else page.textContent = "—";
+      append(row, "td", "", match && match.page_offset != null ? match.page_offset : "—");
       if (!match) {
         const candidateRow = append(rows, "tr", "unmatched");
         const cell = append(candidateRow, "td", "", "Top-3 候选：");
-        cell.colSpan = 7;
+        cell.colSpan = 9;
         (candidates[String(index)] || []).forEach((candidate) => {
           const detail = append(cell, "p", "", candidate.title + " · Fused " + Number(candidate.fused).toFixed(3) + " · Semantic " + Number(candidate.semantic).toFixed(3) + " · Text " + Number(candidate.text).toFixed(3) + " · ");
           addPageButton(detail, candidate.pdf_page);
         });
       }
     });
+    append(view, "h2", "", "页码 offset 诊断");
+    append(view, "p", "", "覆盖率： " + (pageOffset.with_page_no || 0) + " / " + (pageOffset.total_items || 0) + " · 中位数：" + (pageOffset.median == null ? "—" : pageOffset.median) + " · 离群：" + (pageOffset.outlier_count || 0));
+    append(view, "pre", "config-box", jsonText(pageOffset.distribution || {}));
+    (pageOffset.outliers || []).forEach((item) => append(view, "p", "page-offset-outlier-line", item.title + " · 印刷页 " + item.page_no + " · PDF 第 " + item.pdf_page + " 页 · offset " + item.offset));
     append(view, "h2", "", "未匹配正文标题");
     (data.unmatched_body_titles || []).forEach((item) => {
       const line = append(view, "p", "", item.title + " · ");

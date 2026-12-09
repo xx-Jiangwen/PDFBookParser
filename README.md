@@ -149,6 +149,14 @@ python3 -m pdfbookparser.server --config config.local.json --online
 - `embedding_batch_size` / `PDFBP_EMBEDDING_BATCH_SIZE`：单次 Embedding 请求的最大文本数，默认 `25`，适配 DashScope 等有批大小限制的接口。
 - CLI 对应 `--no-catalog-gap-fill`、`--no-expand-title-candidates`、`--embedding-batch-size`。
 
+模型流式输出：
+
+- `llm_stream` / `PDFBP_LLM_STREAM`、`vlm_stream` / `PDFBP_VLM_STREAM`：取值为 `auto`、`true`、`false`，默认 `auto`。
+- `auto` 对模型名包含 `omni` 的请求使用 SSE；其他模型仍走非流式。若接口错误明确要求流式，会在当前进程内切换并记住该模型。
+- CLI 对应 `--llm-stream auto|true|false`、`--vlm-stream auto|true|false`。
+- VLM 目录抽取会读取目录页图像中的印刷页码；融合结果缺页码时按同名条目顺序从 VLM 结果回填。`02_toc_chunks` 记录文本、图像和缺失三种来源统计。
+- 匹配后的印刷页与 PDF 页偏移诊断写入 `04_matching.*`，概览显示页码覆盖率。
+
 ### 本地预览静态页
 
 ```bash

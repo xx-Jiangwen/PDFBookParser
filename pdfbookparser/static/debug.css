@@ -49,6 +49,8 @@ th, td { padding: 7px 8px; text-align: left; vertical-align: top; border-bottom:
 th { position: sticky; top: 0; background: #f3f6f7; white-space: nowrap; }
 tr:last-child td { border-bottom: 0; }
 tr.inconsistent { background: #fff5dc; }
+tr.page-offset-outlier { background: #fff0db; }
+.page-offset-outlier-line { color: #a45522; }
 tr.weak { background: #fff9e9; }
 tr.unmatched { background: #fff0f0; }
 .filter-row { display: flex; gap: 12px; flex-wrap: wrap; margin: 0 0 10px; }

@@ -130,6 +130,11 @@ def render_toc_chunks_md(chunks: Sequence[Dict[str, Any]]) -> str:
                 len(chunk.get("text_items", [])), len(chunk.get("vlm_items", [])),
                 len(chunk.get("merged_items", [])), len(chunk.get("fallback_items", []))),
             "- 块内融合来源：%s。" % chunk.get("fusion_source", "unknown"),
+            "- 页码来源：文本 %d；图像 %d；缺失 %d。" % (
+                (chunk.get("page_sources") or {}).get("text", 0),
+                (chunk.get("page_sources") or {}).get("image", 0),
+                (chunk.get("page_sources") or {}).get("missing", 0),
+            ),
             "",
         ])
     return "\n".join(lines)
@@ -163,27 +168,68 @@ def render_matching_md(
     lines = [
         "# 标题匹配",
         "",
-        "| 目录项 | 正文标题 | 类型 | Fused | Semantic | Text | 正文 PDF 页 |",
-        "|---|---|---|---:|---:|---:|---:|",
+        "| 目录项 | 印刷页 | 正文标题 | 类型 | Fused | Semantic | Text | 正文 PDF 页 | 偏移 |",
+        "|---|---:|---|---|---:|---:|---:|---:|---:|",
     ]
     by_toc = {entry.get("toc_index"): entry for entry in match_table}
     candidates = matching.get("unmatched_candidates", {})
     for index, item in enumerate(items):
         match = by_toc.get(index)
+        printed_page = (
+            match.get("toc_page_no")
+            if match is not None
+            else item.page_no
+        )
+        offset = match.get("page_offset") if match else None
         if match:
             icon = "✅" if match.get("kind") == "strong" else ("⚠️" if match.get("kind") == "weak" else "✅")
             page_idx = match.get("content_page_idx")
-            lines.append("| %s %s | %s | %s | %.3f | %.3f | %.3f | %s |" % (
-                icon, item.title, match.get("content_title", ""), match.get("kind", ""),
+            lines.append("| %s %s | %s | %s | %s | %.3f | %.3f | %.3f | %s | %s |" % (
+                icon, item.title, printed_page if printed_page is not None else "—",
+                match.get("content_title", ""), match.get("kind", ""),
                 match.get("score", 0), match.get("semantic", 0), match.get("text", 0),
-                page_idx + 1 if isinstance(page_idx, int) else "—"))
+                page_idx + 1 if isinstance(page_idx, int) else "—",
+                offset if offset is not None else "—"))
         else:
-            lines.append("| ❌ %s | 未匹配 | none | — | — | — | — |" % item.title)
+            lines.append(
+                "| ❌ %s | %s | 未匹配 | none | — | — | — | — | — |"
+                % (item.title, printed_page if printed_page is not None else "—")
+            )
             for candidate in candidates.get(str(index), candidates.get(index, [])):
-                lines.append("| ↳ 候选：%s | — | — | %.3f | %.3f | %.3f | %s |" % (
+                lines.append("| ↳ 候选：%s | — | — | — | %.3f | %.3f | %.3f | %s | — |" % (
                     candidate.get("title", ""), candidate.get("fused", 0),
                     candidate.get("semantic", 0), candidate.get("text", 0),
                     candidate.get("page_idx", -1) + 1))
+    page_offset = matching.get("page_offset") or {}
+    lines.extend(["", "## 页码 offset", ""])
+    lines.append(
+        "- 覆盖率：%d / %d（%.1f%%）。" % (
+            page_offset.get("with_page_no", 0),
+            page_offset.get("total_items", len(items)),
+            float(page_offset.get("coverage") or 0.0) * 100,
+        )
+    )
+    median = page_offset.get("median")
+    lines.append("- offset 中位数：%s。" % (median if median is not None else "—"))
+    lines.append(
+        "- offset 分布：%s。" % json.dumps(
+            page_offset.get("distribution", {}),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
+    lines.append(
+        "- 偏离中位数超过 2：%d 条。" % page_offset.get("outlier_count", 0)
+    )
+    for outlier in page_offset.get("outliers", []):
+        lines.append(
+            "- %s：印刷页 %s，PDF 页 %s，offset %s。" % (
+                outlier.get("title"),
+                outlier.get("page_no"),
+                outlier.get("pdf_page"),
+                outlier.get("offset"),
+            )
+        )
     used = {match.get("content_index") for match in match_table}
     lines.extend(["", "## 未匹配正文标题", ""])
     for index, section in enumerate(sections):
@@ -474,6 +520,15 @@ def write_run_artifacts(
         "- 目录页（PDF 页）：%s" % ", ".join(str(index + 1) for index in toc_pages),
         "- 目录条目：%d" % len(items),
         "- 匹配：%s / %s" % (match_stats.get("matched_count", 0), match_stats.get("catalog_count", 0)),
+        "- 页码覆盖：%s / %s（%.1f%%）" % (
+            (match_stats.get("page_offset") or {}).get("with_page_no", 0),
+            len(items),
+            float((match_stats.get("page_offset") or {}).get("coverage") or 0.0) * 100,
+        ),
+        "- 页码 offset 中位数：%s；离群：%s" % (
+            (match_stats.get("page_offset") or {}).get("median", "—"),
+            (match_stats.get("page_offset") or {}).get("outlier_count", 0),
+        ),
         "- 模型调用：%s" % json.dumps(gateway.calls, ensure_ascii=False),
         "- 阶段耗时（秒）：%s" % json.dumps(elapsed, ensure_ascii=False), "", "## 文件", "",
     ]
