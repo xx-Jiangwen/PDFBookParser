@@ -2,10 +2,17 @@
 
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from typing import Callable
 
-from pdfbookparser.retrieval.backend import SqliteBackend
+from pdfbookparser.config import Config
+from pdfbookparser.retrieval.backend import QueryInput, SqliteBackend
+from pdfbookparser.retrieval.es_backend import (
+    ElasticsearchBackend,
+    ElasticsearchError,
+    ElasticsearchTransport,
+)
 from pdfbookparser.retrieval.tokenizer import tokenize, tokenized_text
 
 
@@ -15,7 +22,7 @@ class BackendContract:
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.db = str(Path(self.temporary.name) / "contract.db")
-        self.backend = self.backend_factory(self.db)
+        self.backend = self.make_backend(self.db)
         self.backend.upsert_book(
             {
                 "book_id": "contract-book",
@@ -119,7 +126,14 @@ class BackendContract:
     def tearDown(self):
         if hasattr(self.backend, "close"):
             self.backend.close()
+        self.cleanup_backend()
         self.temporary.cleanup()
+
+    def make_backend(self, path):
+        return self.backend_factory(path)
+
+    def cleanup_backend(self):
+        return None
 
     def filters(self):
         return {
@@ -153,10 +167,19 @@ class BackendContract:
         self.assertEqual(len(subtree), 2)
 
     def test_recalls_return_ordered_raw_scores(self):
-        bm25 = self.backend.bm25_chunks(["牛顿"], self.filters(), 10)
+        bm25 = self.backend.bm25_chunks(
+            QueryInput(text="牛顿", tokens=("牛顿",)),
+            self.filters(),
+            10,
+        )
         self.assertEqual(bm25[0].item_id, "contract-book:2:0")
         self.assertGreater(bm25[0].score, bm25[-1].score if len(bm25) > 1 else -1)
-        nodes = self.backend.bm25_nodes(tokenize("第一章"), self.filters(), 10)
+        text = "第一章"
+        nodes = self.backend.bm25_nodes(
+            QueryInput(text=text, tokens=tuple(tokenize(text))),
+            self.filters(),
+            10,
+        )
         self.assertEqual(
             {node.item_id for node in nodes},
             {"contract-book:1", "contract-book:2"},
@@ -187,6 +210,37 @@ class SqliteBackendContractTest(BackendContract, unittest.TestCase):
     backend_factory = staticmethod(
         lambda path: SqliteBackend(path, create=True)
     )
+
+
+class ElasticsearchBackendContractTest(BackendContract, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        url = "http://127.0.0.1:9200"
+        try:
+            ElasticsearchTransport(url, timeout=2).request("GET", "/")
+        except Exception as exc:
+            raise unittest.SkipTest("Elasticsearch 不可达：%s" % exc)
+
+    def setUp(self):
+        self.prefix = "pdfbp_test_" + uuid.uuid4().hex[:12]
+        self.config = Config(
+            es_url="http://127.0.0.1:9200",
+            es_index_prefix=self.prefix,
+            es_analyzer="auto",
+            es_timeout=5,
+        )
+        super().setUp()
+
+    def make_backend(self, path):
+        return ElasticsearchBackend(
+            path,
+            config=self.config,
+            bulk_size=2,
+        )
+
+    def cleanup_backend(self):
+        for suffix in ("books", "nodes", "chunks"):
+            self.backend.delete_index(self.prefix + "_" + suffix)
 
 
 if __name__ == "__main__":
