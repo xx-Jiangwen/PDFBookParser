@@ -59,7 +59,32 @@ chmod 600 config.local.json
 python3 -m pdfbookparser --config config.local.json --input ... --output ...
 ```
 
-MinerU Token 也可作为 `mineru_api_token` 写入此本地配置，或通过 `PDFBP_MINERU_API_TOKEN` 环境变量提供；启动本地服务后，仅上传 PDF 即会触发 MinerU 云端解析。
+MinerU 支持三种来源：
+
+- `mineru_backend="cloud"`：使用 `mineru_api_token` 调用官方云端。
+- `mineru_backend="local"`：使用 `mineru_local_url` 调用自部署服务。
+- `mineru_backend="auto"`：默认值。优先探测本地服务，不可达时自动回退云端。
+
+Windows 局域网示例（只写本地 `config.local.json`，不要提交）：
+
+```json
+{
+  "mineru_backend": "auto",
+  "mineru_local_url": "http://192.168.110.67:8000",
+  "mineru_tier": "standard",
+  "mineru_api_token": "仅云端 fallback 需要时填写"
+}
+```
+
+对应环境变量为 `PDFBP_MINERU_BACKEND`、`PDFBP_MINERU_LOCAL_URL`、
+`PDFBP_MINERU_TIER`、`PDFBP_MINERU_PAGE_RANGE`、
+`PDFBP_MINERU_TIMEOUT`；云端 Token 仍使用 `PDFBP_MINERU_API_TOKEN`。
+本地和私有网段会显式绕过系统代理，避免回环/LAN 请求被代理变成 502。
+自部署 MinerU 4.x 的 ZIP 使用 `structured_content.json`/`middle_json.json`，
+与官方云端的 `*_content_list_v2.json` 不同。适配层会统一标题、正文、目录、
+页码与 bbox 表示后再进入解析流水线；两者产生的是同一个 v2 输入契约，
+上层评测无需区分来源。`/api/parse` 的 `source` 会保留
+`mineru_local` 或 `mineru_api` 以便审计。
 
 `--pdf` 可省略，程序会在输入 JSON 所在目录自动寻找 `*_origin.pdf`，再退化为任意 PDF。没有 PDF 或未安装 PyMuPDF 时，VLM 通道自动降级。
 
@@ -95,13 +120,18 @@ python3 -m pdfbookparser.server --config config.json --online
    - 自动计算 PDF SHA-256，先查完整结果缓存；相同 PDF 且解析配置未变时直接返回，不再调用 MinerU、LLM 或 Embedding；
    - 若完整结果缓存未命中，再查 MinerU v2 中间结果缓存，命中时跳过 MinerU 云端，但按当前配置重新运行目录识别与匹配；
    - 也会按 PDF SHA-256 精确查找 `~/MinerU`（或 `--mineru-dir` / `PDFBP_MINERU_DIR` 指定目录）中的本机 MinerU 产物；
-   - 所有缓存都未命中时，配置 `PDFBP_MINERU_API_TOKEN` 后自动调用 MinerU 云端，并缓存中间结果和最终结构化结果。
+   - 所有缓存都未命中时，按 `mineru_backend` 调用自部署或官方云端
+     MinerU，并缓存中间结果和最终结构化结果。
 
 缓存默认保存在 `~/.cache/pdfbookparser/`，可通过 `PDFBP_CACHE_DIR` 更改。完整结果缓存键包含 PDF 内容哈希、解析配置、模型配置及解析器版本；更改这些条件会自动使完整结果缓存失效，但仍可复用 MinerU 中间结果。上传页的「强制重新解析」仅作为手动覆盖选项，正常使用不需要勾选。
 
-MinerU 云端解析采用官方 v4 本地文件批量上传接口，模型默认 `vlm`，可通过 `PDFBP_MINERU_MODEL_VERSION` 设为 `pipeline`。MinerU 限制单文件不超过 200 MB、200 页。Token 只由本地服务端读取，不会传给浏览器。
+MinerU 云端解析采用官方 v4 本地文件批量上传接口，模型默认 `vlm`。自
+部署服务使用 `/v1/tasks`。两端的 ZIP 包装和块类型不同，适配层会在进入
+解析流水线前统一转换为项目支持的 v2 `content_list`，包括
+`doc_title/paragraph_title/index` 映射、bbox 缩放和目录点线规范化。
+Token 只由本地服务端读取，不会传给浏览器。
 
-默认强制离线规则路径，不需要任何模型 Key；只有传入 `--online` 且模型配置完整时才允许调用 LLM / VLM / Embedding。`/api/parse` 返回的 `source` 字段会标明本次实际使用的是 `result_cache`、`mineru_cache`、`mineru_artifact`、`mineru_api`、`mineru_json` 或 `parsed_result`。
+默认强制离线规则路径，不需要任何模型 Key；只有传入 `--online` 且模型配置完整时才允许调用 LLM / VLM / Embedding。`/api/parse` 返回的 `source` 字段会标明本次实际使用的是 `result_cache`、`mineru_cache`、`mineru_artifact`、`mineru_local`、`mineru_api`、`mineru_json` 或 `parsed_result`。
 
 ### 原文与解析结果对照
 
