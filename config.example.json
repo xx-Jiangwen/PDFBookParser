@@ -33,6 +33,7 @@
   "page_number_base": 1,
   "refine_levels": true,
   "catalog_gap_fill": true,
+  "gap_fill_recurring_min": 3,
   "expand_title_candidates": true,
   "max_llm_pages": 0,
   "toc_scan_pages": 0,

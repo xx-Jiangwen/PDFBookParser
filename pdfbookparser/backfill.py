@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .config import Config
@@ -25,8 +26,12 @@ from .models import (
     TocNode,
 )
 from .similarity import normalize_title
+from .toc import numbering_level
 
 _MAX_EXPANDED_TITLE_CHARS = 40
+_VOLUME_ONLY_RE = re.compile(
+    r"^卷\s*[一二三四五六七八九十百千零〇两\d]+$"
+)
 _HEADING_PATTERNS: Tuple[Tuple[re.Pattern[str], str, int], ...] = (
     (re.compile(r"^第\s*[一二三四五六七八九十百千零〇两\d]+\s*[章篇卷部编](?:\s|$)"), "chapter", 1),
     (re.compile(r"^第\s*[一二三四五六七八九十百千零〇两\d]+\s*节(?:\s|$)"), "section", 2),
@@ -235,6 +240,102 @@ def attach_content(
     }
 
 
+def _recurring_section_titles(
+    sections: Sequence[ContentSection],
+    items: Sequence[TocItem],
+    minimum: int,
+) -> Tuple[Dict[str, int], Dict[str, str]]:
+    counts: Counter[str] = Counter()
+    displays: Dict[str, str] = {}
+    for section in sections:
+        key = normalize_title(section.title)
+        counts[key] += 1
+        displays.setdefault(key, section.title)
+
+    catalog_titles = {normalize_title(item.title) for item in items}
+    recurring = {
+        key: count
+        for key, count in counts.items()
+        if count >= minimum and key not in catalog_titles
+    }
+    return recurring, {
+        key: displays[key]
+        for key in recurring
+    }
+
+
+def _merge_section_into_node(
+    node: TocNode,
+    section: ContentSection,
+    reason: str,
+    content_index: int,
+    prepend: bool = False,
+) -> None:
+    blocks = [section.title_block] + list(section.blocks)
+    if prepend:
+        node.content = blocks + node.content
+    else:
+        node.content.extend(blocks)
+    node.page_start = (
+        section.page_start
+        if node.page_start is None
+        else min(node.page_start, section.page_start)
+    )
+    node.page_end = (
+        section.page_end
+        if node.page_end is None
+        else max(node.page_end, section.page_end)
+    )
+    merged = node.metadata.setdefault("merged_sections", [])
+    merged.append(
+        {
+            "title": section.title,
+            "reason": reason,
+            "content_index": content_index,
+            "page_start": section.page_start,
+            "page_end": section.page_end,
+        }
+    )
+
+
+def _mark_section(
+    attach_meta: Dict[str, Any],
+    content_index: int,
+    source: str,
+    target: Optional[TocNode],
+    reason: str,
+) -> None:
+    for record in attach_meta.get("section_map", []):
+        if record.get("content_index") != content_index:
+            continue
+        record["matched"] = True
+        record["match_source"] = source
+        record["merged_into"] = target.title if target is not None else None
+        record["merge_reason"] = reason
+        if source == "inferred":
+            record["inferred"] = True
+        break
+    attach_meta["unmatched_sections"] = [
+        item
+        for item in attach_meta.get("unmatched_sections", [])
+        if item.get("content_index") != content_index
+    ]
+
+
+def _insertion_level(
+    section: ContentSection,
+    previous_catalog: Optional[TocNode],
+) -> int:
+    numbered_level = numbering_level(section.title, True)
+    inferred_level = numbered_level or int(section.level or 1)
+    inferred_level = max(1, min(6, inferred_level))
+    if previous_catalog is None:
+        return inferred_level
+    if numbered_level == 1:
+        return 1
+    return min(6, max(inferred_level, previous_catalog.level + 1))
+
+
 def fill_catalog_gaps(
     root: TocNode,
     items: Sequence[TocItem],
@@ -250,7 +351,15 @@ def fill_catalog_gaps(
     匹配关系；目录页之前的前置内容不补入，避免把封面/出版说明当成章。
     """
     if not config.catalog_gap_fill:
-        return {"enabled": False, "count": 0, "items": []}
+        return {
+            "enabled": False,
+            "count": 0,
+            "items": [],
+            "inserted": [],
+            "merged_recurring": [],
+            "merged_prefix": [],
+            "recurring_titles": {},
+        }
 
     nodes = root.walk()[1:]
     if len(nodes) != len(items):
@@ -258,6 +367,10 @@ def fill_catalog_gaps(
             "enabled": True,
             "count": 0,
             "items": [],
+            "inserted": [],
+            "merged_recurring": [],
+            "merged_prefix": [],
+            "recurring_titles": {},
             "skipped_reason": "catalog_tree_mismatch",
         }
 
@@ -282,6 +395,10 @@ def fill_catalog_gaps(
             "enabled": True,
             "count": 0,
             "items": [],
+            "inserted": [],
+            "merged_recurring": [],
+            "merged_prefix": [],
+            "recurring_titles": {},
             "skipped_no_anchor": len(sections) - len(matched_content),
         }
 
@@ -310,11 +427,30 @@ def fill_catalog_gaps(
             parent = parent_map.get(id(parent)) or root
         return parent
 
+    recurring_counts, recurring_displays = _recurring_section_titles(
+        sections,
+        items,
+        config.gap_fill_recurring_min,
+    )
     inserted: List[Dict[str, Any]] = []
+    merged_recurring: List[Dict[str, Any]] = []
+    merged_prefix: List[Dict[str, Any]] = []
     last_inferred: Optional[TocNode] = None
     last_gap: Optional[Tuple[Any, Any]] = None
+    previous_node: Optional[TocNode] = None
+    node_by_content = {
+        match.content_index: nodes[match.toc_index]
+        for match in matches
+        if match.content_index >= 0 and 0 <= match.toc_index < len(nodes)
+    }
 
-    for content_index in sorted(candidates):
+    for content_index in range(len(sections)):
+        if content_index in matched_content:
+            previous_node = node_by_content.get(content_index)
+            continue
+        if content_index not in candidates:
+            continue
+
         section = sections[content_index]
         prev_anchor = None
         next_anchor = None
@@ -324,6 +460,77 @@ def fill_catalog_gaps(
             elif anchor["content_index"] > content_index:
                 next_anchor = anchor
                 break
+
+        if (
+            _VOLUME_ONLY_RE.fullmatch(section.title.strip())
+            and len(section.blocks) <= 1
+            and next_anchor is not None
+            and next_anchor["node"].page_start is not None
+            and abs(section.title_page_idx - next_anchor["node"].page_start) <= 1
+        ):
+            target = next_anchor["node"]
+            prefix = section.title.strip()
+            existing = target.metadata.get("title_prefix")
+            if existing:
+                target.metadata["title_prefix"] = "%s %s" % (existing, prefix)
+            else:
+                target.metadata["title_prefix"] = prefix
+            _merge_section_into_node(
+                target,
+                section,
+                "纯卷号且紧邻下一目录锚点",
+                content_index,
+                prepend=True,
+            )
+            _mark_section(
+                attach_meta,
+                content_index,
+                "merged_prefix",
+                target,
+                "纯卷号并入下一目录锚点",
+            )
+            merged_prefix.append(
+                {
+                    "title": section.title,
+                    "title_prefix": prefix,
+                    "merged_into": target.title,
+                    "page_start": section.page_start,
+                    "page_end": section.page_end,
+                    "content_index": content_index,
+                    "content_count": len(section.blocks) + 1,
+                }
+            )
+            continue
+
+        recurring_key = normalize_title(section.title)
+        if recurring_key in recurring_counts:
+            if previous_node is not None:
+                _merge_section_into_node(
+                    previous_node,
+                    section,
+                    "重复栏目并入上一节点",
+                    content_index,
+                )
+                _mark_section(
+                    attach_meta,
+                    content_index,
+                    "merged_into_previous",
+                    previous_node,
+                    "重复栏目并入上一节点",
+                )
+                merged_recurring.append(
+                    {
+                        "title": section.title,
+                        "normalized_title": recurring_key,
+                        "count": recurring_counts[recurring_key],
+                        "merged_into": previous_node.title,
+                        "page_start": section.page_start,
+                        "page_end": section.page_end,
+                        "content_index": content_index,
+                        "content_count": len(section.blocks) + 1,
+                    }
+                )
+            continue
 
         gap: Tuple[Any, Any] = (
             prev_anchor["toc_index"] if prev_anchor else "__before__",
@@ -338,8 +545,8 @@ def fill_catalog_gaps(
             )
         )
         next_node: Optional[TocNode] = next_anchor["node"] if next_anchor else None
-        level = int(section.level or 1)
-        level = max(1, min(6, level))
+        previous_catalog = prev_anchor["node"] if prev_anchor else None
+        level = _insertion_level(section, previous_catalog)
 
         node = TocNode(
             title=section.title,
@@ -405,17 +612,13 @@ def fill_catalog_gaps(
         parent.children.insert(insert_at, node)
         node.metadata["catalog_parent"] = parent.title if parent is not root else None
 
-        for record in attach_meta.get("section_map", []):
-            if record.get("content_index") == content_index:
-                record["matched"] = True
-                record["match_source"] = "inferred"
-                record["inferred"] = True
-                break
-        attach_meta["unmatched_sections"] = [
-            item
-            for item in attach_meta.get("unmatched_sections", [])
-            if item.get("content_index") != content_index
-        ]
+        _mark_section(
+            attach_meta,
+            content_index,
+            "inferred",
+            node,
+            "正文标题位于相邻目录锚点之间",
+        )
         inserted.append(
             {
                 "title": section.title,
@@ -433,6 +636,7 @@ def fill_catalog_gaps(
             }
         )
         last_inferred = node
+        previous_node = node
 
     _fill_node_pages(root)
     attach_meta["inferred_sections"] = inserted
@@ -440,6 +644,16 @@ def fill_catalog_gaps(
         "enabled": True,
         "count": len(inserted),
         "items": inserted,
+        "inserted": inserted,
+        "merged_recurring": merged_recurring,
+        "merged_prefix": merged_prefix,
+        "recurring_titles": {
+            recurring_displays[key]: count
+            for key, count in sorted(
+                recurring_counts.items(),
+                key=lambda item: (-item[1], item[0]),
+            )
+        },
         "skipped_front_matter": skipped_front_matter,
     }
 

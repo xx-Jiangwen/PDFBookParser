@@ -62,6 +62,7 @@ _ENV_MAP = {
     "PDFBP_TOC_SCAN_TAIL": ("toc_scan_tail", _as_bool),
     "PDFBP_REFINE_LEVELS": ("refine_levels", _as_bool),
     "PDFBP_CATALOG_GAP_FILL": ("catalog_gap_fill", _as_bool),
+    "PDFBP_GAP_FILL_RECURRING_MIN": ("gap_fill_recurring_min", _as_int),
     "PDFBP_EXPAND_TITLE_CANDIDATES": ("expand_title_candidates", _as_bool),
     "PDFBP_INCLUDE_NOISE": ("include_noise", _as_bool),
     "PDFBP_INCLUDE_BBOX": ("include_bbox", _as_bool),
@@ -104,8 +105,9 @@ class Config:
         strong_threshold: 强匹配融合相似度阈值。
         weak_threshold: 弱匹配融合相似度阈值。
         max_lookahead: 强匹配单次最多前向检查的正文标题数，0 表示不限制。
-        refine_levels: 是否用匹配到的正文标题 level 修正目录节点层级。
+        refine_levels: 是否允许用正文标题 level 对不可信 fallback 条目做受限修正。
         catalog_gap_fill: 是否把未匹配正文标题补入原目录相邻节点之间，默认开启。
+        gap_fill_recurring_min: 正文章节标题重复达到该次数时视为栏目，不再补目。
         expand_title_candidates: 是否把无 text_level 的短行标题（卷/章/附录等）纳入正文标题候选，默认开启。
         max_llm_pages: 页面分类最多调用 LLM 的页数，0 表示全部。
     """
@@ -149,6 +151,7 @@ class Config:
 
     refine_levels: bool = True
     catalog_gap_fill: bool = True
+    gap_fill_recurring_min: int = 3
     expand_title_candidates: bool = True
     max_llm_pages: int = 0
     toc_scan_pages: int = 0
@@ -238,6 +241,7 @@ class Config:
         self.beta = self.beta / total
         if self.toc_continuity_gap < 0:
             self.toc_continuity_gap = 0
+        self.gap_fill_recurring_min = max(1, int(self.gap_fill_recurring_min))
         if self.render_dpi <= 0:
             self.render_dpi = 120
         if self.max_page_chars <= 0:
