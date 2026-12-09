@@ -317,6 +317,29 @@ class IndexAndSearchTest(unittest.TestCase):
             options=SearchOptions(section_scope="self"),
         )
         self.assertTrue(self_scope["hits"])
+        weak = search(
+            self.db,
+            "牛顿",
+            mode="hybrid_hier",
+            top_k=5,
+            gateway=gateway,
+            options=SearchOptions(section_weight=0.1),
+        )
+        self.assertTrue(
+            any("section" in hit["match"]["ranks"] for hit in weak["hits"])
+        )
+        decay = search(
+            self.db,
+            "牛顿",
+            mode="hybrid_hier",
+            top_k=5,
+            gateway=gateway,
+            options=SearchOptions(
+                section_scope="ancestor_decay",
+                ancestor_decay=0.5,
+            ),
+        )
+        self.assertTrue(decay["hits"])
 
     def test_filters_scope_diversity_expand_and_truncation(self):
         narrowed = search(
