@@ -4,7 +4,10 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
+from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
 from pdfbookparser.config import Config
 from pdfbookparser.llm import ModelGateway
@@ -462,6 +465,26 @@ class ChatWithToolsTest(unittest.TestCase):
             result["tool_calls"][0]["function"]["name"],
             "search",
         )
+
+    def test_http_403_marks_quota_exhausted(self):
+        config = Config(
+            llm_base_url="https://example.invalid/v1",
+            llm_api_key="secret",
+            llm_model="fake",
+        )
+        gateway = ModelGateway(config)
+        error = urllib.error.HTTPError(
+            "https://example.invalid/v1/chat/completions",
+            403,
+            "Forbidden",
+            {},
+            BytesIO(b'{"error":{"code":"insufficient_quota"}}'),
+        )
+        with patch.object(gateway, "_post", side_effect=error):
+            self.assertIsNone(
+                gateway._chat([], "fake", "quota test")
+            )
+        self.assertTrue(gateway.quota_exhausted)
 
 
 if __name__ == "__main__":

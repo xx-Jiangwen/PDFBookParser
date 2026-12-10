@@ -18,6 +18,15 @@ from .llm import ModelGateway
 from .retrieval.agent import TOOLS, RetrievalAgent, verify_citation
 from .retrieval.backend import RetrievalBackend, select_backend
 from .retrieval.router import route
+from .retrieval.router import (
+    ROUTER_MAX_K,
+    RouterCache,
+    _constrain_nodes,
+    _routing_toc,
+    cached_route_parsed,
+    compact_toc,
+    estimate_tokens,
+)
 from .retrieval.search import SearchOptions, search
 from .retrieval_evaluation import (
     PromptCache,
@@ -32,6 +41,10 @@ DEFAULT_DATASETS = (
     "output/eval/retrieval/shiji-selected.qa.json",
 )
 DEFAULT_OUTPUT = "output/eval/agent"
+
+
+class QuotaExceeded(RuntimeError):
+    """Stop an evaluation after the first quota failure."""
 
 
 def _sha256(value: str) -> str:
@@ -55,22 +68,229 @@ def stable_sample(
     return selected[: max(0, count)]
 
 
-def estimate_calls(question_count: int, sample_per_book: int) -> Dict[str, int]:
-    """Upper-bound LLM calls for the fixed P3c protocol."""
-    sampled = sample_per_book * 2
-    estimate = {
-        "route_evaluation": question_count * 4,
-        "single_rag": sampled,
-        "route_rag": sampled,
-        "agent_maximum": sampled * 6,
-        "judge": sampled,
-        "cross_book_refusal_maximum": sampled * 7,
-        "native_tools_probe": 1,
+def stable_split_sample(
+    questions: Sequence[Mapping[str, Any]],
+    count: int,
+    split: str,
+) -> List[Dict[str, Any]]:
+    """Deterministically sample one side of the fixed dev/test split."""
+    if split not in {"dev", "test"}:
+        raise ValueError("split 必须是 dev 或 test")
+    selected = [
+        dict(question)
+        for question in questions
+        if stable_split(
+            str((question.get("gold") or {}).get("chunk_id") or "")
+        )
+        == split
+    ]
+    selected.sort(key=lambda item: _sha256(str(item.get("qid") or "")))
+    return selected[: max(0, count)]
+
+
+def prompt_cache_models(directory: str) -> Dict[str, int]:
+    """Count model-labelled prompt-cache entries without network calls."""
+    result: Dict[str, int] = {}
+    root = Path(directory)
+    if not root.exists():
+        return result
+    for path in root.glob("*.json"):
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        model = value.get("model")
+        if isinstance(model, str) and model:
+            result[model] = result.get(model, 0) + 1
+    return result
+
+
+def estimate_route_tokens(
+    datasets: Sequence[Mapping[str, Any]],
+    *,
+    backend: RetrievalBackend,
+    config: Config,
+    model: str,
+    dev_sample: int,
+    test_sample: int,
+) -> Dict[str, Any]:
+    """Estimate route prompts and exact cached route-prompt hits."""
+    cache = RouterCache(config.router_cache_dir)
+    questions = {}
+    for dataset in datasets:
+        book_id = str(dataset["book_id"])
+        available = [
+            question
+            for question in dataset.get("questions") or []
+            if question.get("status") != "rejected"
+        ]
+        selected = (
+            stable_split_sample(available, dev_sample, "dev")
+            + stable_split_sample(available, test_sample, "test")
+        )
+        for question in selected:
+            questions[(book_id, question["text"])] = question
+    nodes_by_book = {
+        str(dataset["book_id"]): backend.get_all_nodes(
+            [str(dataset["book_id"])]
+        )
+        for dataset in datasets
     }
-    estimate["total"] = sum(
-        value for key, value in estimate.items() if key != "total"
+    planned = 0
+    cached = 0
+    call_count = 0
+    cache_hits = 0
+    for (book_id, question_text) in questions:
+        nodes = nodes_by_book[book_id]
+        compact = compact_toc(backend, book_id)
+        if len(compact) <= config.router_max_toc_chars:
+            prompt_tokens = estimate_tokens(compact) + 300
+            planned += prompt_tokens
+            call_count += 1
+            parsed = cached_route_parsed(
+                cache,
+                model=model,
+                question=question_text,
+                compact=compact,
+            )
+            if parsed is not None:
+                cached += prompt_tokens
+                cache_hits += 1
+            continue
+        initial, _level = _routing_toc(
+            backend,
+            book_id,
+            config.router_max_toc_chars,
+        )
+        initial_tokens = estimate_tokens(initial) + 300
+        planned += initial_tokens + estimate_tokens(compact) + 300
+        call_count += 2
+        first = cached_route_parsed(
+            cache,
+            model=model,
+            question=question_text,
+            compact=initial,
+        )
+        if first is None:
+            continue
+        cached += initial_tokens
+        cache_hits += 1
+        branches, _invalid, _corrected = _constrain_nodes(
+            first,
+            nodes=nodes,
+            k=ROUTER_MAX_K,
+        )
+        second_text = "\n".join(
+            compact_toc(
+                backend,
+                book_id,
+                node_id=item["node_id"],
+            )
+            for item in branches
+        )
+        if len(second_text) > config.router_max_toc_chars:
+            second_text = second_text[: config.router_max_toc_chars]
+        second_tokens = estimate_tokens(second_text) + 300
+        if cached_route_parsed(
+            cache,
+            model=model,
+            question=question_text,
+            compact=second_text,
+        ) is not None:
+            cached += second_tokens
+            cache_hits += 1
+    return {
+        "route_questions": len(questions),
+        "route_calls": call_count,
+        "route_cache_hits": cache_hits,
+        "route_cached_tokens": cached,
+        "route_new_tokens": max(0, planned - cached),
+        "route_planned_tokens": planned,
+    }
+
+
+def estimate_evaluation_tokens(
+    datasets: Sequence[Mapping[str, Any]],
+    *,
+    backend: RetrievalBackend,
+    config: Config,
+    model: str,
+    route_dev_sample: int,
+    route_test_sample: int,
+    sample: int,
+    refusal_sample: int,
+    cache_dir: str,
+) -> Dict[str, Any]:
+    """Estimate uncached input tokens for the complete P3c evaluation."""
+    route_estimate = estimate_route_tokens(
+        datasets,
+        backend=backend,
+        config=config,
+        model=model,
+        dev_sample=route_dev_sample,
+        test_sample=route_test_sample,
     )
-    return estimate
+    gold_tokens = [
+        estimate_tokens(str(question.get("gold_text") or ""))
+        for dataset in datasets
+        for question in dataset.get("questions") or []
+    ]
+    average_chunk_tokens = (
+        int(sum(gold_tokens) / len(gold_tokens))
+        if gold_tokens
+        else 250
+    )
+    per_rag = 5 * average_chunk_tokens + 300
+    answer_count = sample * len(datasets)
+    refusal_count = refusal_sample * len(datasets)
+    judge_tokens = sum(
+        average_chunk_tokens + 600
+        for _index in range(answer_count * 3)
+    )
+    prompt_estimate = {
+        "single_rag_tokens": answer_count * per_rag,
+        "route_rag_tokens": answer_count * per_rag,
+        "agent_tokens": answer_count * config.agent_max_tokens,
+        "judge_tokens": judge_tokens,
+        "refusal_tokens": refusal_count
+        * (
+            2 * per_rag
+            + config.agent_max_tokens
+        ),
+        "native_tools_probe_tokens": 300,
+    }
+    prompt_cache_by_model = prompt_cache_models(cache_dir)
+    prompt_cache_entries = prompt_cache_by_model.get(model, 0)
+    prompt_cache_tokens = min(
+        prompt_cache_entries,
+        answer_count * 3,
+    ) * min(per_rag, config.agent_max_tokens)
+    prompt_new = max(
+        0,
+        sum(prompt_estimate.values()) - prompt_cache_tokens,
+    )
+    total_new = route_estimate["route_new_tokens"] + prompt_new
+    return {
+        **route_estimate,
+        "average_gold_tokens": average_chunk_tokens,
+        "estimated_rag_prompt_tokens": per_rag,
+        "answer_queries": answer_count,
+        "refusal_queries": refusal_count,
+        "prompt_estimate": prompt_estimate,
+        "prompt_cache_entries_by_model": prompt_cache_by_model,
+        "prompt_cache_hits_estimated": prompt_cache_entries,
+        "prompt_cached_tokens": prompt_cache_tokens,
+        "prompt_new_tokens": prompt_new,
+        "total_cache_hits": (
+            route_estimate["route_cache_hits"]
+            + prompt_cache_entries
+        ),
+        "total_cached_tokens": (
+            route_estimate["route_cached_tokens"]
+            + prompt_cache_tokens
+        ),
+        "estimated_new_tokens": total_new,
+    }
 
 
 def _hierarchy(backend: RetrievalBackend, book_id: str) -> Dict[str, Dict[str, Any]]:
@@ -118,13 +338,14 @@ def _metric_row(
     question: Mapping[str, Any],
     result: Mapping[str, Any],
     hierarchy: Mapping[str, Mapping[str, Any]],
+    route_override: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     metrics = evaluate_rankings(
         question,
         result.get("hits") or [],
         hierarchy=hierarchy,
     )
-    route = result.get("route") or {}
+    route = route_override or result.get("route") or {}
     route_hits = route_accuracy(
         route,
         str(question["gold"]["node_id"]),
@@ -153,19 +374,28 @@ def evaluate_route_retrieval(
     bootstrap_iterations: int,
     seed: int,
     route_workers: int = 4,
+    dev_sample: int = 30,
+    test_sample: int = 40,
 ) -> Dict[str, Any]:
     """Evaluate hybrid and routed retrieval on the fixed dev/test split."""
     rows = []
     prefetch = {}
+    sampled_questions: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
     for dataset in datasets:
         book_id = str(dataset["book_id"])
-        for question in dataset.get("questions") or []:
-            if question.get("status") == "rejected":
-                continue
-            for k in (3, 5):
-                prefetch[
-                    (book_id, question["text"], k)
-                ] = question["text"]
+        questions = [
+            question
+            for question in dataset.get("questions") or []
+            if question.get("status") != "rejected"
+        ]
+        dev = stable_split_sample(questions, dev_sample, "dev")
+        test = stable_split_sample(questions, test_sample, "test")
+        sampled_questions[book_id] = {
+            "dev": dev,
+            "test": test,
+        }
+        for question in dev + test:
+            prefetch[(book_id, question["text"])] = question["text"]
     if len(prefetch) > 1 and route_workers > 1:
         with ThreadPoolExecutor(max_workers=route_workers) as executor:
             list(
@@ -176,58 +406,116 @@ def evaluate_route_retrieval(
                         backend=backend,
                         gateway=gateway,
                         config=gateway.config,
-                        k=item[0][2],
+                        k=5,
                     ),
                     prefetch.items(),
                 )
             )
             if not gateway.llm_available:
-                raise RuntimeError(
+                raise QuotaExceeded(
                     "目录路由期间模型不可用或额度耗尽；"
                     "成功缓存已保留，请恢复额度后重跑"
                 )
+    def evaluate_question(
+        dataset: Mapping[str, Any],
+        hierarchy: Mapping[str, Mapping[str, Any]],
+        question: Mapping[str, Any],
+        label: str,
+        split: str,
+    ) -> Dict[str, Any]:
+        base_mode = (
+            "hybrid"
+            if label == "hybrid"
+            else label.rsplit("_k", 1)[0]
+        )
+        route_k = int(label.rsplit("_k", 1)[1]) if "_k" in label else 3
+        full_route = route(
+            question["text"],
+            str(dataset["book_id"]),
+            backend=backend,
+            gateway=gateway,
+            config=gateway.config,
+            k=5,
+        ).to_dict()
+        result = search(
+            "",
+            question["text"],
+            top_k=10,
+            mode=base_mode,
+            book_ids=[dataset["book_id"]],
+            gateway=gateway,
+            backend=backend,
+            options=SearchOptions(route_k=route_k),
+        )
+        return _metric_row(
+            mode=label,
+            book_id=str(dataset["book_id"]),
+            split=split,
+            qid=question["qid"],
+            question=question,
+            result=result,
+            hierarchy=hierarchy,
+            route_override=full_route,
+        )
+
     for dataset in datasets:
         book_id = str(dataset["book_id"])
         hierarchy = _hierarchy(backend, book_id)
-        questions = [
-            question
-            for question in dataset.get("questions") or []
-            if question.get("status") != "rejected"
-        ]
-        settings = [
-            ("hybrid", SearchOptions(route_k=3)),
-            ("route_only_k3", SearchOptions(route_k=3)),
-            ("route_hybrid_k3", SearchOptions(route_k=3)),
-            ("route_only_k5", SearchOptions(route_k=5)),
-            ("route_hybrid_k5", SearchOptions(route_k=5)),
-        ]
-        for question in questions:
-            split = stable_split(question["gold"]["chunk_id"])
-            for label, options in settings:
-                base_mode = (
-                    "hybrid"
-                    if label == "hybrid"
-                    else label.rsplit("_k", 1)[0]
-                )
-                result = search(
-                    "",
-                    question["text"],
-                    top_k=10,
-                    mode=base_mode,
-                    book_ids=[book_id],
-                    gateway=gateway,
-                    backend=backend,
-                    options=options,
-                )
+        for question in sampled_questions[book_id]["dev"]:
+            for label in (
+                "hybrid",
+                "route_only_k3",
+                "route_hybrid_k3",
+                "route_only_k5",
+                "route_hybrid_k5",
+            ):
                 rows.append(
-                    _metric_row(
-                        mode=label,
-                        book_id=book_id,
-                        split=split,
-                        qid=question["qid"],
-                        question=question,
-                        result=result,
-                        hierarchy=hierarchy,
+                    evaluate_question(
+                        dataset,
+                        hierarchy,
+                        question,
+                        label,
+                        "dev",
+                    )
+                )
+    dev_candidates = (
+        "route_only_k3",
+        "route_hybrid_k3",
+        "route_only_k5",
+        "route_hybrid_k5",
+    )
+    dev_recall = {
+        mode: aggregate_metrics(
+            [
+                {"metrics": row["metrics"]}
+                for row in rows
+                if row["mode"] == mode and row["split"] == "dev"
+            ]
+        )["section"].get("recall@3", 0.0)
+        for mode in dev_candidates
+    }
+    selected_dev_mode = max(
+        dev_candidates,
+        key=lambda mode: float(dev_recall[mode]),
+    )
+    selected_k = int(selected_dev_mode.rsplit("_k", 1)[1])
+    for dataset in datasets:
+        book_id = str(dataset["book_id"])
+        hierarchy = _hierarchy(backend, book_id)
+        test_labels = [
+            "hybrid",
+            "route_only_k%d" % selected_k,
+            "route_hybrid_k%d" % selected_k,
+        ]
+        for question in sampled_questions[book_id]["test"]:
+            for label in test_labels:
+                rows.append(
+                    evaluate_question(
+                        dataset,
+                        hierarchy,
+                        question,
+                        label,
+                        "test",
                     )
                 )
     aggregate = {}
@@ -251,7 +539,7 @@ def evaluate_route_retrieval(
     route_rows = [
         row
         for row in rows
-        if row["mode"] in {"route_hybrid_k3", "route_hybrid_k5"}
+        if row["mode"].startswith("route_hybrid_k")
     ]
     route_metrics = {}
     for split in ("dev", "test", "all"):
@@ -287,29 +575,32 @@ def evaluate_route_retrieval(
             ),
         }
     significance = []
-    for mode in (
-        "route_only_k3",
-        "route_hybrid_k3",
-        "route_only_k5",
-        "route_hybrid_k5",
-    ):
-        for split in ("dev", "test"):
-            significance.extend(
-                _pair_bootstrap(
-                    rows,
-                    mode,
-                    "hybrid",
-                    split=split,
-                    seed=seed,
-                    iterations=bootstrap_iterations,
-                )
+    for mode in dev_candidates:
+        significance.extend(
+            _pair_bootstrap(
+                rows,
+                mode,
+                "hybrid",
+                split="dev",
+                seed=seed,
+                iterations=bootstrap_iterations,
             )
-    dev_choice = max(
-        ("route_only_k3", "route_hybrid_k3", "route_only_k5", "route_hybrid_k5"),
-        key=lambda mode: float(
-            aggregate[mode]["dev"]["section"].get("recall@3", 0.0)
-        ),
-    )
+        )
+    for mode in (
+        "route_only_k%d" % selected_k,
+        "route_hybrid_k%d" % selected_k,
+    ):
+        significance.extend(
+            _pair_bootstrap(
+                rows,
+                mode,
+                "hybrid",
+                split="test",
+                seed=seed,
+                iterations=bootstrap_iterations,
+            )
+        )
+    dev_choice = selected_dev_mode
     baseline_test = float(
         aggregate["hybrid"]["test"]["section"].get("recall@3", 0.0)
     )
@@ -338,6 +629,7 @@ def evaluate_route_retrieval(
         "significance": significance,
         "decision": {
             "selected_on_dev": dev_choice,
+            "selected_k": selected_k,
             "test_recall@3": chosen_test,
             "hybrid_test_recall@3": baseline_test,
             "improved": improved,
@@ -347,6 +639,13 @@ def evaluate_route_retrieval(
                 if improved
                 else "测试集未证明路由检索优于 hybrid；默认模式保持 hybrid。"
             ),
+        },
+        "samples": {
+            book_id: {
+                split: [question["qid"] for question in questions]
+                for split, questions in values.items()
+            }
+            for book_id, values in sampled_questions.items()
         },
     }
 
@@ -526,6 +825,8 @@ def _run_system(
     cache: PromptCache,
     trace_dir: str,
 ) -> Dict[str, Any]:
+    if isinstance(gateway, ModelGateway) and not gateway.llm_available:
+        raise QuotaExceeded("模型额度耗尽，停止安排后续回答调用")
     started = time.monotonic()
     mode = "hybrid" if system == "S1" else "route_hybrid"
     if system in {"S1", "S2"}:
@@ -673,6 +974,7 @@ def evaluate_agent_systems(
     seed: int,
     bootstrap_iterations: int,
     workers: int = 4,
+    refusal_sample: int = 10,
 ) -> Dict[str, Any]:
     """Compare single RAG, routed RAG and the ReAct agent."""
     cache = PromptCache(cache_dir, gateway)
@@ -713,7 +1015,6 @@ def evaluate_agent_systems(
     )
     refusal = _refusal_evaluation(
         datasets,
-        samples_by_book,
         backend=backend,
         gateway=gateway,
         config=config,
@@ -722,6 +1023,7 @@ def evaluate_agent_systems(
         output_dir=output_dir,
         call_logs=call_logs,
         workers=workers,
+        refusal_sample=refusal_sample,
     )
     summary = _agent_summary(rows)
     significance = []
@@ -819,7 +1121,6 @@ def _percentile(values: Sequence[float], percentile: float) -> float:
 
 def _refusal_evaluation(
     datasets: Sequence[Mapping[str, Any]],
-    samples_by_book: Mapping[str, Sequence[Mapping[str, Any]]],
     *,
     backend: RetrievalBackend,
     gateway: ModelGateway,
@@ -829,6 +1130,7 @@ def _refusal_evaluation(
     output_dir: str,
     call_logs: List[Dict[str, Any]],
     workers: int,
+    refusal_sample: int,
 ) -> Dict[str, Any]:
     tasks = []
     for dataset in datasets:
@@ -844,7 +1146,7 @@ def _refusal_evaluation(
                 for question in others[0].get("questions") or []
                 if question.get("status") != "rejected"
             ],
-            len(samples_by_book.get(dataset["book_id"], [])),
+            refusal_sample,
         )
         for question in foreign:
             for system in ("S1", "S2", "S3"):
@@ -1020,6 +1322,8 @@ def _route_table(route: Mapping[str, Any]) -> List[str]:
     ):
         for split in ("dev", "test"):
             metrics = route["aggregate"][mode][split]
+            if not metrics.get("count"):
+                continue
             lines.append(
                 "| %s | %s | %.4f | %.4f | %.4f | %.4f | %.4f | %.4f |"
                 % (
@@ -1036,7 +1340,11 @@ def _route_table(route: Mapping[str, Any]) -> List[str]:
     lines.extend(
         [
             "",
-            "决策：%s" % route["decision"]["statement"],
+            "开发集选择 k=%s；决策：%s"
+            % (
+                route["decision"].get("selected_k"),
+                route["decision"]["statement"],
+            ),
             "",
         ]
     )
@@ -1083,12 +1391,23 @@ def render_agent_report(report: Mapping[str, Any]) -> str:
         ),
         "- 样本：每本测试集 %s 题；总问题数 %s"
         % (report["sample"], report["question_count"]),
+        "- 路由抽样：每本 dev %s / test %s；拒答抽样：每本 %s"
+        % (
+            report.get("route_dev_sample", ""),
+            report.get("route_test_sample", ""),
+            report.get("refusal_sample", ""),
+        ),
         "- native tools 探测：%s；实际协议：%s"
         % (
             "可用" if report["tools_probe"]["native_tools_supported"] else "不可用",
             "tools" if report["tools_probe"]["native_tools_supported"] else "JSON 动作（auto 回退）",
         ),
-        "- 估算调用：%s" % report["call_estimate"]["total"],
+        "- 预计新增输入 token：%s；缓存命中 token：%s；路由缓存命中：%s"
+        % (
+            report["token_estimate"]["estimated_new_tokens"],
+            report["token_estimate"]["total_cached_tokens"],
+            report["token_estimate"]["route_cache_hits"],
+        ),
         "- 数据：P3b 固定测试集；未审核题仍按原数据集状态使用",
         "",
         "## 摘要结论",
@@ -1247,6 +1566,79 @@ def render_agent_report(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _write_partial_report(
+    output_dir: str,
+    *,
+    model: str,
+    stage: str,
+    token_estimate: Mapping[str, Any],
+    call_records: Sequence[Mapping[str, Any]],
+    reason: str,
+) -> str:
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "report.md"
+    remaining = {
+        "routing": [
+            "完成目录路由抽样",
+            "在开发集选择 k",
+            "在测试集报告一次",
+            "完成 S1/S2/S3 回答、判官、拒答、显著性、成本与失败分析",
+        ],
+        "answers": [
+            "完成剩余 S1/S2/S3 回答和判官调用",
+            "完成拒答、显著性、成本与失败分析",
+        ],
+        "agent": [
+            "完成剩余 Agent、判官和拒答调用",
+            "完成显著性、成本与失败分析",
+        ],
+    }.get(stage, ["恢复额度后重跑完整评测"])
+    markdown = "\n".join(
+        [
+            "# PARTIAL：P3c 评测未完成",
+            "",
+            "- 模型：%s" % model,
+            "- 中止阶段：%s" % stage,
+            "- 原因：%s" % reason,
+            "- 预计新增 token：%s"
+            % token_estimate.get("estimated_new_tokens"),
+            "- 路由缓存命中：%s"
+            % token_estimate.get("route_cache_hits"),
+            "",
+            "## 剩余工作",
+            "",
+        ]
+        + ["- %s" % item for item in remaining]
+        + [
+            "",
+            "本文件不提供主表、显著性、Agent 或成本结论；成功缓存已保留。",
+            "",
+        ]
+    )
+    path.write_text(markdown, encoding="utf-8")
+    (out / "report.json").write_text(
+        json.dumps(
+            {
+                "partial": True,
+                "model": model,
+                "stage": stage,
+                "reason": reason,
+                "token_estimate": dict(token_estimate),
+                "remaining": remaining,
+                "llm_calls": list(call_records),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (out / "per_query.jsonl").write_text("", encoding="utf-8")
+    _write_call_log(out / "llm_calls.jsonl", call_records)
+    return str(path)
+
+
 def run_agent_evaluation(
     datasets: Sequence[Mapping[str, Any]],
     *,
@@ -1262,6 +1654,11 @@ def run_agent_evaluation(
     probe_tools: bool = True,
     route_workers: int = 4,
     max_concurrency: int = 4,
+    route_dev_sample: int = 30,
+    route_test_sample: int = 40,
+    refusal_sample: int = 10,
+    max_tokens: int = 900000,
+    dry_run: bool = False,
     prior_route_cache_model: str = "",
     prior_route_cache_count: int = 0,
     assume_tools_supported: bool = False,
@@ -1269,17 +1666,39 @@ def run_agent_evaluation(
 ) -> Dict[str, Any]:
     started = time.monotonic()
     out = Path(output_dir)
+    token_estimate = estimate_evaluation_tokens(
+        datasets,
+        backend=backend,
+        config=config,
+        model=config.llm_model,
+        route_dev_sample=route_dev_sample,
+        route_test_sample=route_test_sample,
+        sample=sample,
+        refusal_sample=refusal_sample,
+        cache_dir=cache_dir,
+    )
+    if dry_run:
+        return {
+            "dry_run": True,
+            "model": config.llm_model,
+            "sample": sample,
+            "route_dev_sample": route_dev_sample,
+            "route_test_sample": route_test_sample,
+            "refusal_sample": refusal_sample,
+            "token_estimate": token_estimate,
+            "within_budget": (
+                token_estimate["estimated_new_tokens"] <= max_tokens
+            ),
+        }
+    if token_estimate["estimated_new_tokens"] > max_tokens:
+        raise ValueError(
+            "预计新增 %d tokens，超过 --max-tokens=%d；"
+            "请减小 --sample、--route-dev-sample、"
+            "--route-test-sample 或 --refusal-sample"
+            % (token_estimate["estimated_new_tokens"], max_tokens)
+        )
     out.mkdir(parents=True, exist_ok=True)
     (out / "traces").mkdir(parents=True, exist_ok=True)
-    question_count = sum(
-        len(dataset.get("questions") or []) for dataset in datasets
-    )
-    estimate = estimate_calls(question_count, sample)
-    adjusted = False
-    if estimate["total"] > 1500 and sample > 20:
-        sample = 20
-        adjusted = True
-        estimate = estimate_calls(question_count, sample)
     if assume_tools_supported:
         probe = {
             "native_tools_supported": True,
@@ -1296,31 +1715,73 @@ def run_agent_evaluation(
             "response": None,
         }
     if not gateway.llm_available and probe_tools:
-        raise RuntimeError(
-            "模型不可用或额度耗尽，无法运行目录路由与 Agent 评测；"
-            "成功的路由缓存会保留，恢复额度后重跑即可继续"
+        path = _write_partial_report(
+            output_dir,
+            model=config.llm_model,
+            stage="probe",
+            token_estimate=token_estimate,
+            call_records=gateway.call_records,
+            reason="模型探测失败或额度耗尽",
         )
-    route = evaluate_route_retrieval(
-        datasets,
-        backend=backend,
-        gateway=gateway,
-        bootstrap_iterations=bootstrap_iterations,
-        seed=seed,
-        route_workers=route_workers,
-    )
-    agent = evaluate_agent_systems(
-        datasets,
-        backend=backend,
-        gateway=gateway,
-        config=config,
-        db=db,
-        sample=sample,
-        cache_dir=cache_dir,
-        output_dir=str(out),
-        seed=seed,
-        bootstrap_iterations=bootstrap_iterations,
-        workers=max_concurrency,
-    )
+        raise QuotaExceeded(
+            "模型不可用或额度耗尽；PARTIAL=%s" % path
+        )
+    try:
+        route = evaluate_route_retrieval(
+            datasets,
+            backend=backend,
+            gateway=gateway,
+            bootstrap_iterations=bootstrap_iterations,
+            seed=seed,
+            route_workers=route_workers,
+            dev_sample=route_dev_sample,
+            test_sample=route_test_sample,
+        )
+    except QuotaExceeded as exc:
+        path = _write_partial_report(
+            output_dir,
+            model=config.llm_model,
+            stage="routing",
+            token_estimate=token_estimate,
+            call_records=gateway.call_records,
+            reason=str(exc),
+        )
+        raise QuotaExceeded("%s；PARTIAL=%s" % (exc, path))
+    try:
+        agent = evaluate_agent_systems(
+            datasets,
+            backend=backend,
+            gateway=gateway,
+            config=config,
+            db=db,
+            sample=sample,
+            cache_dir=cache_dir,
+            output_dir=str(out),
+            seed=seed,
+            bootstrap_iterations=bootstrap_iterations,
+            workers=max_concurrency,
+            refusal_sample=refusal_sample,
+        )
+    except QuotaExceeded as exc:
+        path = _write_partial_report(
+            output_dir,
+            model=config.llm_model,
+            stage="answers",
+            token_estimate=token_estimate,
+            call_records=gateway.call_records,
+            reason=str(exc),
+        )
+        raise QuotaExceeded("%s；PARTIAL=%s" % (exc, path))
+    if gateway.quota_exhausted:
+        path = _write_partial_report(
+            output_dir,
+            model=config.llm_model,
+            stage="answers",
+            token_estimate=token_estimate,
+            call_records=gateway.call_records,
+            reason="评测调用期间检测到 HTTP 403/额度耗尽",
+        )
+        raise QuotaExceeded("检测到模型额度耗尽；PARTIAL=%s" % path)
     usage = {
         "prompt_tokens": 0,
         "completion_tokens": 0,
@@ -1406,7 +1867,9 @@ def run_agent_evaluation(
             ],
         },
         "sample": sample,
-        "sample_adjusted_to_20": adjusted,
+        "route_dev_sample": route_dev_sample,
+        "route_test_sample": route_test_sample,
+        "refusal_sample": refusal_sample,
         "question_count": sum(
             len(
                 [
@@ -1417,7 +1880,7 @@ def run_agent_evaluation(
             )
             for dataset in datasets
         ),
-        "call_estimate": estimate,
+        "token_estimate": token_estimate,
         "tools_probe": probe,
         "route": route,
         "agent": agent,
@@ -1489,7 +1952,12 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
         description="P3c 目录路由与检索 Agent 评测",
     )
     parser.add_argument("--dataset", nargs="+", default=list(DEFAULT_DATASETS))
-    parser.add_argument("--sample", type=int, default=40)
+    parser.add_argument("--sample", type=int, default=20)
+    parser.add_argument("--refusal-sample", type=int, default=10)
+    parser.add_argument("--route-dev-sample", type=int, default=30)
+    parser.add_argument("--route-test-sample", type=int, default=40)
+    parser.add_argument("--max-tokens", type=int, default=900000)
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--seed", type=int, default=20261209)
     parser.add_argument("--bootstrap-iterations", type=int, default=2000)
     parser.add_argument("--route-workers", type=int, default=4)
@@ -1574,6 +2042,11 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
                 if args.backend == "sqlite"
                 else max(1, args.max_concurrency)
             ),
+            route_dev_sample=max(0, args.route_dev_sample),
+            route_test_sample=max(0, args.route_test_sample),
+            refusal_sample=max(0, args.refusal_sample),
+            max_tokens=max(1, args.max_tokens),
+            dry_run=args.dry_run,
             prior_route_cache_model=args.prior_route_cache_model,
             prior_route_cache_count=max(
                 0,
@@ -1582,12 +2055,29 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
             assume_tools_supported=args.assume_tools_supported,
             partial_route_caches=partial_route_caches,
         )
+        if report.get("dry_run"):
+            print(
+                json.dumps(
+                    {
+                        "model": report["model"],
+                        "sample": report["sample"],
+                        "route_dev_sample": report["route_dev_sample"],
+                        "route_test_sample": report["route_test_sample"],
+                        "refusal_sample": report["refusal_sample"],
+                        "token_estimate": report["token_estimate"],
+                        "within_budget": report["within_budget"],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
         print(
             json.dumps(
                 {
                     "report": os.path.join(args.out, "report.md"),
                     "sample": report["sample"],
-                    "call_estimate": report["call_estimate"],
+                    "token_estimate": report["token_estimate"],
                     "tools": report["tools_probe"][
                         "native_tools_supported"
                     ],

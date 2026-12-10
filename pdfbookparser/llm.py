@@ -152,6 +152,7 @@ class ModelGateway:
         self._llm_failed = False
         self._vlm_failed = False
         self._embedding_failed = False
+        self.quota_exhausted = False
         self._embedding_cache: Dict[str, List[float]] = {}
         self.calls = {"llm": 0, "vlm": 0, "embedding": 0}
         self._lock = threading.RLock()
@@ -295,6 +296,9 @@ class ModelGateway:
                 )
                 return content
             except urllib.error.HTTPError as exc:
+                if exc.code == 403:
+                    with self._lock:
+                        self.quota_exhausted = True
                 detail = ""
                 try:
                     detail = exc.read().decode("utf-8", errors="replace")[:300]
@@ -503,6 +507,9 @@ class ModelGateway:
         try:
             data = self._post(self._chat_url(), payload)
         except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 403:
+                with self._lock:
+                    self.quota_exhausted = True
             self._record_failure(
                 messages,
                 selected_model,

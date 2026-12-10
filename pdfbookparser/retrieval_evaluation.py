@@ -367,6 +367,7 @@ class PromptCache:
             path.write_text(
                 json.dumps(
                     {
+                        "model": model,
                         "parsed": parsed,
                         "usage": usage,
                         "response": response_text,
