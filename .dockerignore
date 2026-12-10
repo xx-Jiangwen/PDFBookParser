@@ -1,0 +1,11 @@
+.git
+.trae
+技术预研资料
+output
+*.db
+*.pdf
+config.local.json
+**/__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache

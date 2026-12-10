@@ -1,4 +1,31 @@
 services:
+  app:
+    build:
+      context: .
+    container_name: pdfbookparser-app
+    depends_on:
+      pdfbookparser-elasticsearch:
+        condition: service_healthy
+    environment:
+      PDFBP_ES_URL: http://pdfbookparser-elasticsearch:9200
+      PDFBP_RETRIEVAL_BACKEND: es
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./output:/app/output
+      - ./config.local.json:/app/config.local.json:ro
+    command:
+      - python
+      - -m
+      - pdfbookparser.server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8765"
+      - --config
+      - /app/config.local.json
+      - --online
+
   pdfbookparser-elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.19.23
     container_name: pdfbookparser-elasticsearch
