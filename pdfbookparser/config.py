@@ -396,7 +396,7 @@ class Config:
             float(self.adaptive_score_threshold),
         )
         self.retrieval_default_mode = (
-            self.retrieval_default_mode or "hybrid"
+            self.retrieval_default_mode or "hybrid_rerank"
         ).strip().lower()
         if self.retrieval_default_mode not in {
             "bm25",
