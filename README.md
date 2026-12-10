@@ -284,6 +284,19 @@ python3 -m pdfbookparser eval agent \
 
 评测只用固定的 P3b 测试集抽样，比较单次 RAG、路由 RAG 与 ReAct Agent，并报告证据命中、引用校验、答案判分、跨书拒答和成本。协议和局限见 [检索评测说明](docs/检索评测说明.md)。
 
+可先在不调用模型或 Embedding 的情况下比较候选模型的缓存复用：
+
+```bash
+python3 -m pdfbookparser eval agent --dry-run \
+  --config config.local.json \
+  --llm-model qwen4-max \
+  --llm-stream false
+```
+
+运行前会估算新增输入 token；超过 `--max-tokens`（默认 900000）时会在
+第一次调用前中止。遇到 HTTP 403 或额度错误会写出标记 `PARTIAL` 的报告
+并以非零状态退出，成功缓存保留。
+
 ## 检索与 MCP
 
 默认使用 Elasticsearch 建立 `pdfbp_books`、`pdfbp_nodes`、`pdfbp_chunks` 三个共享索引；Elasticsearch 不可达时自动降级到 SQLite：
