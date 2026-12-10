@@ -181,6 +181,11 @@ def evaluate_route_retrieval(
                     prefetch.items(),
                 )
             )
+            if not gateway.llm_available:
+                raise RuntimeError(
+                    "目录路由期间模型不可用或额度耗尽；"
+                    "成功缓存已保留，请恢复额度后重跑"
+                )
     for dataset in datasets:
         book_id = str(dataset["book_id"])
         hierarchy = _hierarchy(backend, book_id)
@@ -1060,6 +1065,13 @@ def render_agent_report(report: Mapping[str, Any]) -> str:
         "# P3c 目录路由与检索 Agent 评测",
         "",
         "- 模型：%s" % report["model"],
+        "- 路由 / 作答 / Agent / 判官模型：%s / %s / %s / %s"
+        % (
+            report["provenance"]["routing_model"],
+            report["provenance"]["answer_model"],
+            report["provenance"]["agent_model"],
+            report["provenance"]["judge_model"],
+        ),
         "- 样本：每本测试集 %s 题；总问题数 %s"
         % (report["sample"], report["question_count"]),
         "- native tools 探测：%s；实际协议：%s"
@@ -1073,11 +1085,41 @@ def render_agent_report(report: Mapping[str, Any]) -> str:
         "## 摘要结论",
         "",
     ]
+    for book_id, provenance in report["provenance"][
+        "dataset_generators"
+    ].items():
+        lines.append(
+            "- 数据集 %s：生成 %s；校验 %s"
+            % (
+                book_id,
+                " / ".join(provenance["generation_models"]),
+                " / ".join(provenance["validation_models"]),
+            )
+        )
+    prior = report["provenance"]["prior_route_cache"]
+    if prior["successful_responses"]:
+        lines.append(
+            "- 独立说明：另有一次中断的 %s 路由运行留下 %d 个成功响应；"
+            "该运行未覆盖完整问题集，因此不计入本报告任何指标。"
+            % (prior["model"], prior["successful_responses"])
+        )
+    for partial in report["provenance"].get(
+        "partial_route_caches",
+        [],
+    ):
+        lines.append(
+            "- 独立说明：%s 的中断路由运行留下 %d 个成功响应；"
+            "未完成完整比较，不进入主表、显著性检验或消融。"
+            % (
+                partial["model"],
+                partial["successful_responses"],
+            )
+        )
     summary = agent["summary"]
     for system in ("S1", "S2", "S3"):
         row = summary.get(system, {}).get("combined", {})
         lines.append(
-        "%s 的证据命中率为 %.4f，答案判官均分为 %.4f/2，平均 %.2f 步。"
+            "%s 的证据命中率为 %.4f，答案判官均分为 %.4f/2，平均 %.2f 步。"
             % (
                 system,
                 row.get("evidence_hit", 0),
@@ -1203,6 +1245,10 @@ def run_agent_evaluation(
     probe_tools: bool = True,
     route_workers: int = 4,
     max_concurrency: int = 4,
+    prior_route_cache_model: str = "",
+    prior_route_cache_count: int = 0,
+    assume_tools_supported: bool = False,
+    partial_route_caches: Optional[Sequence[Tuple[str, int]]] = None,
 ) -> Dict[str, Any]:
     started = time.monotonic()
     out = Path(output_dir)
@@ -1217,15 +1263,21 @@ def run_agent_evaluation(
         sample = 20
         adjusted = True
         estimate = estimate_calls(question_count, sample)
-    probe = (
-        probe_native_tools(gateway)
-        if probe_tools
-        else {
+    if assume_tools_supported:
+        probe = {
+            "native_tools_supported": True,
+            "elapsed_ms": 0,
+            "response": None,
+            "reused_external_probe": True,
+        }
+    elif probe_tools:
+        probe = probe_native_tools(gateway)
+    else:
+        probe = {
             "native_tools_supported": False,
             "elapsed_ms": 0,
             "response": None,
         }
-    )
     if not gateway.llm_available and probe_tools:
         raise RuntimeError(
             "模型不可用或额度耗尽，无法运行目录路由与 Agent 评测；"
@@ -1293,6 +1345,49 @@ def run_agent_evaluation(
             datetime.timezone.utc
         ).isoformat(),
         "model": config.llm_model,
+        "provenance": {
+            "routing_model": config.llm_model,
+            "answer_model": config.llm_model,
+            "agent_model": config.llm_model,
+            "judge_model": config.llm_model,
+            "dataset_generators": {
+                dataset["book_id"]: {
+                    "generation_model": dataset.get(
+                        "generation_model",
+                        dataset.get("model"),
+                    ),
+                    "validation_model": dataset.get(
+                        "validation_model",
+                        dataset.get("model"),
+                    ),
+                    "generation_models": dataset.get(
+                        "generation_models",
+                        [dataset.get("model")],
+                    ),
+                    "validation_models": dataset.get(
+                        "validation_models",
+                        [dataset.get("model")],
+                    ),
+                }
+                for dataset in datasets
+            },
+            "prior_route_cache": {
+                "model": prior_route_cache_model,
+                "successful_responses": max(
+                    0,
+                    int(prior_route_cache_count),
+                ),
+                "complete_metrics": False,
+            },
+            "partial_route_caches": [
+                {
+                    "model": model,
+                    "successful_responses": max(0, int(count)),
+                    "complete_metrics": False,
+                }
+                for model, count in (partial_route_caches or [])
+            ],
+        },
         "sample": sample,
         "sample_adjusted_to_20": adjusted,
         "question_count": sum(
@@ -1382,6 +1477,19 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--bootstrap-iterations", type=int, default=2000)
     parser.add_argument("--route-workers", type=int, default=4)
     parser.add_argument("--max-concurrency", type=int, default=4)
+    parser.add_argument("--prior-route-cache-model", default="")
+    parser.add_argument("--prior-route-cache-count", type=int, default=0)
+    parser.add_argument(
+        "--partial-route-cache",
+        action="append",
+        default=[],
+        metavar="MODEL=COUNT",
+    )
+    parser.add_argument(
+        "--assume-tools-supported",
+        action="store_true",
+        help="复用本次任务已成功执行的单次原生 tools 探测",
+    )
     parser.add_argument("--backend", choices=["es", "sqlite"], default="es")
     parser.add_argument("--db", default="output/index/library.db")
     parser.add_argument("--config")
@@ -1419,6 +1527,14 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
             create=False,
         )
         backend = selection.backend
+        partial_route_caches = []
+        for item in args.partial_route_cache:
+            if "=" not in item:
+                raise ValueError("--partial-route-cache 必须是 MODEL=COUNT")
+            model, count = item.rsplit("=", 1)
+            if not model:
+                raise ValueError("--partial-route-cache 的模型不能为空")
+            partial_route_caches.append((model, max(0, int(count))))
         report = run_agent_evaluation(
             datasets,
             backend=backend,
@@ -1441,6 +1557,13 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
                 if args.backend == "sqlite"
                 else max(1, args.max_concurrency)
             ),
+            prior_route_cache_model=args.prior_route_cache_model,
+            prior_route_cache_count=max(
+                0,
+                args.prior_route_cache_count,
+            ),
+            assume_tools_supported=args.assume_tools_supported,
+            partial_route_caches=partial_route_caches,
         )
         print(
             json.dumps(

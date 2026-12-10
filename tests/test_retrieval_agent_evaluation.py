@@ -73,6 +73,23 @@ class AgentEvaluationProtocolTest(unittest.TestCase):
         }
         report = {
             "model": "fake",
+            "provenance": {
+                "routing_model": "fake",
+                "answer_model": "fake",
+                "agent_model": "fake",
+                "judge_model": "fake",
+                "dataset_generators": {
+                    "book": {
+                        "generation_models": ["gen"],
+                        "validation_models": ["validate"],
+                    }
+                },
+                "prior_route_cache": {
+                    "model": "old",
+                    "successful_responses": 435,
+                    "complete_metrics": False,
+                },
+            },
             "sample": 20,
             "question_count": 40,
             "tools_probe": {"native_tools_supported": False},
