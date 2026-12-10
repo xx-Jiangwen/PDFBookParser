@@ -204,6 +204,99 @@ class BackendContract:
             {hit.item_id for hit in bm25},
         )
 
+    def test_scope_filter_restricts_recall_to_subtree(self):
+        self.backend.replace_nodes_and_chunks(
+            "contract-book",
+            [
+                {
+                    "node_id": "contract-book:1",
+                    "book_id": "contract-book",
+                    "parent_id": None,
+                    "ord": 0,
+                    "level": 1,
+                    "title": "第一章",
+                    "title_prefix": "",
+                    "path": ["第一章"],
+                    "page_start": 1,
+                    "page_end": 5,
+                    "printed_page": 1,
+                    "source": "test",
+                    "is_inferred": False,
+                    "chunk_count": 1,
+                    "char_count": 6,
+                    "fts_title_path": tokenized_text("第一章"),
+                    "lead": tokenized_text("牛顿"),
+                },
+                {
+                    "node_id": "contract-book:3",
+                    "book_id": "contract-book",
+                    "parent_id": None,
+                    "ord": 1,
+                    "level": 1,
+                    "title": "第二章",
+                    "title_prefix": "",
+                    "path": ["第二章"],
+                    "page_start": 6,
+                    "page_end": 9,
+                    "printed_page": 6,
+                    "source": "test",
+                    "is_inferred": False,
+                    "chunk_count": 1,
+                    "char_count": 6,
+                    "fts_title_path": tokenized_text("第二章"),
+                    "lead": tokenized_text("牛顿"),
+                },
+            ],
+            [
+                {
+                    "chunk_id": "contract-book:1:0",
+                    "book_id": "contract-book",
+                    "node_id": "contract-book:1",
+                    "ord": 0,
+                    "text": "牛顿第一定律",
+                    "page_start": 2,
+                    "page_end": 2,
+                    "block_types": ["paragraph"],
+                    "char_count": 6,
+                    "fts_title_path": tokenized_text("第一章"),
+                    "fts_body": tokenized_text("牛顿第一定律"),
+                },
+                {
+                    "chunk_id": "contract-book:3:0",
+                    "book_id": "contract-book",
+                    "node_id": "contract-book:3",
+                    "ord": 0,
+                    "text": "牛顿第二定律",
+                    "page_start": 7,
+                    "page_end": 7,
+                    "block_types": ["paragraph"],
+                    "char_count": 6,
+                    "fts_title_path": tokenized_text("第二章"),
+                    "fts_body": tokenized_text("牛顿第二定律"),
+                },
+            ],
+        )
+        filters = self.filters()
+        filters["scope_node_id"] = "contract-book:1"
+        chunks = self.backend.bm25_chunks(
+            QueryInput(text="牛顿", tokens=("牛顿",)),
+            filters,
+            10,
+        )
+        nodes = self.backend.bm25_nodes(
+            QueryInput(text="牛顿", tokens=("牛顿",)),
+            filters,
+            10,
+        )
+        self.assertEqual(
+            {hit.item_id for hit in chunks},
+            {"contract-book:1:0"},
+        )
+        self.assertEqual(
+            {hit.item_id for hit in nodes},
+            {"contract-book:1"},
+        )
+
     def test_vector_reuse_metadata_and_delete(self):
         existing = self.backend.get_existing_vectors(
             "contract-book",

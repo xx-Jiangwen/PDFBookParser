@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from dataclasses import dataclass
@@ -11,7 +12,14 @@ from .backend import QueryInput, RecallHit, RetrievalBackend, create_backend
 from .tokenizer import tokenize, unique_query_terms
 
 RRF_K = 60
-MODES = {"bm25", "vector", "hybrid", "hybrid_hier"}
+MODES = {
+    "bm25",
+    "vector",
+    "hybrid",
+    "hybrid_hier",
+    "route_hybrid",
+    "route_only",
+}
 
 
 @dataclass(frozen=True)
@@ -29,6 +37,7 @@ class SearchOptions:
     ancestor_decay: float = 1.0
     section_confidence: float = 0.0
     section_top_k: int = 0
+    route_k: int = 3
 
 
 def _get_backend(
@@ -215,11 +224,75 @@ def _empty_response(query: str, mode: str, started: float) -> Dict[str, Any]:
     return {
         "query": query,
         "mode": mode,
+        "mode_resolved": (
+            "hybrid" if mode == "hybrid_hier" else mode
+        ),
         "took_ms": int((time.monotonic() - started) * 1000),
         "truncated": False,
         "warnings": [],
         "hits": [],
     }
+
+
+def _merge_route_results(
+    *,
+    response: Dict[str, Any],
+    global_result: Optional[Mapping[str, Any]],
+    scoped_results: Sequence[Mapping[str, Any]],
+    route_result: Mapping[str, Any],
+    mode: str,
+    top_k: int,
+    max_per_node: int,
+    max_chars: int,
+    rrf_k: int,
+) -> Dict[str, Any]:
+    source_hits = []
+    if global_result is not None:
+        source_hits.append(list(global_result.get("hits", [])))
+    for result in scoped_results:
+        source_hits.append(list(result.get("hits", [])))
+    rank_scores: Dict[str, float] = {}
+    hit_map: Dict[str, Dict[str, Any]] = {}
+    for hits in source_hits:
+        for rank, hit in enumerate(hits, 1):
+            chunk_id = hit["chunk"]["chunk_id"]
+            rank_scores[chunk_id] = rank_scores.get(chunk_id, 0.0) + (
+                1.0 / (rrf_k + rank)
+            )
+            hit_map.setdefault(chunk_id, hit)
+    per_node: Dict[str, int] = {}
+    selected = []
+    for chunk_id, _score in sorted(
+        rank_scores.items(),
+        key=lambda item: (-item[1], item[0]),
+    ):
+        hit = hit_map[chunk_id]
+        node_id = hit["location"]["node_id"]
+        if per_node.get(node_id, 0) >= max_per_node:
+            continue
+        per_node[node_id] = per_node.get(node_id, 0) + 1
+        selected.append((chunk_id, hit))
+        if len(selected) >= max(top_k * 2, top_k):
+            break
+    remaining = max(0, max_chars)
+    response["hits"] = []
+    for chunk_id, hit in selected[:top_k]:
+        current = json.loads(json.dumps(hit, ensure_ascii=False))
+        text = current.get("chunk", {}).get("text", "")
+        if len(text) > remaining:
+            current["chunk"]["text"] = text[:remaining]
+            response["truncated"] = True
+            text = current["chunk"]["text"]
+        remaining -= len(text)
+        current["rank"] = len(response["hits"]) + 1
+        current["score"] = round(rank_scores[chunk_id], 6)
+        response["hits"].append(current)
+        if remaining <= 0:
+            response["truncated"] = True
+            break
+    response["mode_resolved"] = mode
+    response["route"] = dict(route_result)
+    return response
 
 
 def _filters(
@@ -250,7 +323,7 @@ def search(
     query: str,
     *,
     top_k: int = 5,
-    mode: str = "hybrid_hier",
+    mode: str = "hybrid",
     book_ids: Optional[Sequence[str]] = None,
     scope_node_id: Optional[str] = None,
     min_level: Optional[int] = None,
@@ -271,7 +344,10 @@ def search(
     if mode not in MODES:
         return {
             **_empty_response(query, mode, started),
-            "error": "mode 必须是 bm25、vector、hybrid 或 hybrid_hier",
+            "error": (
+                "mode 必须是 bm25、vector、hybrid、hybrid_hier、"
+                "route_hybrid 或 route_only"
+            ),
         }
     if expand not in {"chunk", "section"}:
         return {
@@ -296,6 +372,127 @@ def search(
             max_per_node=max_per_node,
             bm25_variant="combined",
         )
+        response["mode_resolved"] = (
+            "hybrid" if mode == "hybrid_hier" else mode
+        )
+        if mode in {"route_hybrid", "route_only"}:
+            if gateway is None or len(book_ids or []) != 1:
+                response["warnings"].append(
+                    "目录路由需要单一书籍和可用模型，已回退为 hybrid"
+                )
+                fallback = search(
+                    db,
+                    query,
+                    top_k=top_k,
+                    mode="hybrid",
+                    book_ids=book_ids,
+                    scope_node_id=scope_node_id,
+                    min_level=min_level,
+                    max_level=max_level,
+                    context_chunks=context_chunks,
+                    expand=expand,
+                    max_chars=max_chars,
+                    include_hierarchy=include_hierarchy,
+                    gateway=gateway,
+                    backend=store,
+                    options=effective,
+                )
+                fallback["mode"] = mode
+                fallback["mode_resolved"] = "hybrid"
+                fallback.setdefault("warnings", []).extend(response["warnings"])
+                return fallback
+            from .router import route
+
+            routed = route(
+                query,
+                str(book_ids[0]),
+                backend=store,
+                gateway=gateway,
+                config=gateway.config,
+                k=max(1, int(effective.route_k)),
+            )
+            threshold = float(
+                getattr(gateway.config, "router_min_confidence", 0.0)
+            )
+            if not routed.nodes or routed.confidence < threshold:
+                response["warnings"].extend(routed.warnings)
+                response["warnings"].append(
+                    "路由为空或置信度不足，已回退为 hybrid"
+                )
+                fallback = search(
+                    db,
+                    query,
+                    top_k=top_k,
+                    mode="hybrid",
+                    book_ids=book_ids,
+                    scope_node_id=scope_node_id,
+                    min_level=min_level,
+                    max_level=max_level,
+                    context_chunks=context_chunks,
+                    expand=expand,
+                    max_chars=max_chars,
+                    include_hierarchy=include_hierarchy,
+                    gateway=gateway,
+                    backend=store,
+                    options=effective,
+                )
+                fallback["mode"] = mode
+                fallback["mode_resolved"] = "hybrid"
+                fallback["route"] = routed.to_dict()
+                fallback.setdefault("warnings", []).extend(response["warnings"])
+                return fallback
+            common = dict(
+                db=db,
+                query=query,
+                top_k=max(top_k * 2, 10),
+                mode="hybrid",
+                book_ids=book_ids,
+                min_level=min_level,
+                max_level=max_level,
+                context_chunks=context_chunks,
+                expand=expand,
+                max_chars=1000000,
+                include_hierarchy=include_hierarchy,
+                gateway=gateway,
+                backend=store,
+                options=effective,
+            )
+            global_result = (
+                search(scope_node_id=scope_node_id, **common)
+                if mode == "route_hybrid"
+                else None
+            )
+            scoped_results = [
+                search(scope_node_id=node["node_id"], **common)
+                for node in routed.nodes
+            ]
+            if mode == "route_only" and not any(
+                result.get("hits") for result in scoped_results
+            ):
+                fallback = search(
+                    scope_node_id=scope_node_id,
+                    **{**common, "max_chars": max_chars, "top_k": top_k},
+                )
+                fallback["mode"] = mode
+                fallback["mode_resolved"] = "hybrid"
+                fallback["route"] = routed.to_dict()
+                fallback["warnings"] = response["warnings"] + routed.warnings
+                fallback["warnings"].append("路由子树没有命中，已回退为 hybrid")
+                return fallback
+            merged = _merge_route_results(
+                response=response,
+                global_result=global_result,
+                scoped_results=scoped_results,
+                route_result=routed.to_dict(),
+                mode=mode,
+                top_k=top_k,
+                max_per_node=effective.max_per_node,
+                max_chars=max_chars,
+                rrf_k=effective.rrf_k,
+            )
+            merged["warnings"].extend(routed.warnings)
+            merged["took_ms"] = int((time.monotonic() - started) * 1000)
+            return merged
         model = str(
             getattr(getattr(gateway, "config", None), "embedding_model", "") or ""
         )

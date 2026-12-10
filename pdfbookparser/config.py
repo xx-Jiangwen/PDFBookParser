@@ -95,6 +95,13 @@ _ENV_MAP = {
     "PDFBP_ES_USE_PROXY": ("es_use_proxy", _as_stream),
     "PDFBP_ES_TIMEOUT": ("es_timeout", _as_float),
     "PDFBP_RETRIEVAL_BACKEND": ("retrieval_backend", str),
+    "PDFBP_ROUTER_MAX_TOC_CHARS": ("router_max_toc_chars", _as_int),
+    "PDFBP_ROUTER_MIN_CONFIDENCE": ("router_min_confidence", _as_float),
+    "PDFBP_ROUTER_CACHE_DIR": ("router_cache_dir", str),
+    "PDFBP_AGENT_OBSERVATION_CHARS": ("agent_observation_chars", _as_int),
+    "PDFBP_AGENT_MAX_STEPS": ("agent_max_steps", _as_int),
+    "PDFBP_AGENT_MAX_TOKENS": ("agent_max_tokens", _as_int),
+    "PDFBP_AGENT_PROTOCOL": ("agent_protocol", str),
 }
 
 
@@ -155,6 +162,13 @@ class Config:
         es_use_proxy: auto/true/false；auto 对回环与私有网段绕过代理。
         es_timeout: Elasticsearch 请求超时。
         retrieval_backend: 默认检索后端 ``es`` 或 ``sqlite``。
+        router_max_toc_chars: 单次目录路由的字符上限。
+        router_min_confidence: 路由器可接受的最低置信度。
+        router_cache_dir: 路由模型回复缓存目录。
+        agent_observation_chars: Agent 单条观察最大字符数。
+        agent_max_steps: Agent 最大 ReAct 步数。
+        agent_max_tokens: Agent 累计输入 token 预算。
+        agent_protocol: Agent 协议 ``auto`` / ``tools`` / ``json``。
     """
 
     input_path: str = ""
@@ -224,6 +238,13 @@ class Config:
     es_use_proxy: Union[str, bool] = "auto"
     es_timeout: float = 30.0
     retrieval_backend: str = "es"
+    router_max_toc_chars: int = 6000
+    router_min_confidence: float = 0.35
+    router_cache_dir: str = "output/cache/retrieval"
+    agent_observation_chars: int = 2500
+    agent_max_steps: int = 6
+    agent_max_tokens: int = 24000
+    agent_protocol: str = "auto"
 
     # ------------------------------------------------------------------ 能力判断
     @property
@@ -332,6 +353,20 @@ class Config:
         ).strip().lower()
         if self.retrieval_backend not in {"es", "sqlite"}:
             raise ValueError("retrieval_backend 必须是 es 或 sqlite")
+        self.router_max_toc_chars = max(500, int(self.router_max_toc_chars))
+        self.router_min_confidence = max(
+            0.0,
+            min(1.0, float(self.router_min_confidence)),
+        )
+        self.agent_observation_chars = max(
+            200,
+            int(self.agent_observation_chars),
+        )
+        self.agent_max_steps = max(1, int(self.agent_max_steps))
+        self.agent_max_tokens = max(1000, int(self.agent_max_tokens))
+        self.agent_protocol = (self.agent_protocol or "auto").strip().lower()
+        if self.agent_protocol not in {"auto", "tools", "json"}:
+            raise ValueError("agent_protocol 必须是 auto、tools 或 json")
         if self.render_dpi <= 0:
             self.render_dpi = 120
         if self.max_page_chars <= 0:
