@@ -1,6 +1,6 @@
 """页面类型识别与双模型融合。
 
-流程对应专利步骤 S30：
+页面类型识别流程：
 
 1. LLM 读取“上一页 / 当前页 / 下一页”文本，输出当前页类型与置信度；
 2. VLM 读取页面图像，输出页面类型与置信度；
@@ -9,8 +9,8 @@
 
 from __future__ import annotations
 
-import re
 import logging
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -86,7 +86,7 @@ def fuse_toc_pages(
     results: Sequence[PageTypeResult],
     config: Config,
 ) -> Tuple[Set[int], Dict[str, object]]:
-    """按专利 B31~B36 融合两个目录页码序列。"""
+    """融合 LLM 与 VLM 生成的两组目录页码序列。"""
     llm_pages = _pages_from_results(results, "llm_type", "llm_score", config.toc_min_confidence)
     vlm_pages = _pages_from_results(results, "vlm_type", "vlm_score", config.toc_min_confidence)
     gap = config.toc_continuity_gap
@@ -275,7 +275,6 @@ class PageClassifier:
             "scan_tail_pdf_pages": [index + 1 for index in tail_indices],
             "vlm_candidates": sorted(vlm_candidates),
             "vlm_candidate_pdf_pages": [index + 1 for index in sorted(vlm_candidates)],
-            "toc_pages": sorted(toc_pages),
             "toc_pdf_pages": [index + 1 for index in sorted(toc_pages)],
             "llm_batch_ids": {str(index): batch for index, batch in batch_ids.items()},
             "vlm_batch_ids": {str(index): batch for index, batch in vlm_batch_ids.items()},

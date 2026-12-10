@@ -1,6 +1,5 @@
 """Structure-aware retrieval for parsed PDF books."""
 
-from .indexer import index_document
 from .agent import RetrievalAgent, ask, verify_citation
 from .backend import (
     QueryInput,
@@ -9,8 +8,9 @@ from .backend import (
     create_backend,
     select_backend,
 )
-from .search import SearchOptions, get_toc, list_books, read_section, search
+from .indexer import index_document
 from .router import RouteResult, route
+from .search import SearchOptions, get_toc, list_books, read_section, search
 from .store import connect_database, initialize_database
 
 __all__ = [

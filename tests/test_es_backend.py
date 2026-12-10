@@ -2,14 +2,13 @@
 
 import json
 import tempfile
+import unittest
 import urllib.error
 import urllib.request
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
-
-import unittest
 
 from pdfbookparser.config import Config
 from pdfbookparser.retrieval.backend import QueryInput, select_backend

@@ -5,10 +5,10 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
-from unittest.mock import patch
 
 from pdfbookparser.config import Config
 from pdfbookparser.retrieval.indexer import index_document

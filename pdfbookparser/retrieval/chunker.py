@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _SENTENCE_RE = re.compile(r".+?(?:[。！？；.!?]+|$)", re.DOTALL)
 _MERGED_TYPES = {"paragraph", "list"}

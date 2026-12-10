@@ -7,13 +7,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import statistics
 import time
-import logging
 from typing import Any, Dict, List, Optional, Sequence
 
-from .version import __version__
+from .artifacts import ArtifactWriter, write_run_artifacts
 from .backfill import (
     attach_content,
     build_content_sections,
@@ -22,7 +22,6 @@ from .backfill import (
     sections_to_items,
     serialize_node,
 )
-from .artifacts import ArtifactWriter, write_run_artifacts
 from .config import Config
 from .llm import ModelGateway
 from .matcher import TitleMatcher
@@ -38,6 +37,7 @@ from .models import (
 from .page_classifier import PageClassifier
 from .pdf import PageImageRenderer, guess_pdf_path
 from .toc import TocBuilder, items_to_tree, numbering_level
+from .version import __version__
 
 _LOG = logging.getLogger("pdfbookparser.pipeline")
 

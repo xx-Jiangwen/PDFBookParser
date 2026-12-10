@@ -3,11 +3,11 @@
 import json
 import tempfile
 import unittest
+import urllib.request
 import zipfile
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
-import urllib.request
 
 from pdfbookparser.config import Config
 from pdfbookparser.mineru import normalize_mineru

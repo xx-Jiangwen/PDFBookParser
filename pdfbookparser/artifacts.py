@@ -4,7 +4,7 @@ import json
 import logging
 import os
 from dataclasses import asdict
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 _LOG = logging.getLogger("pdfbookparser.artifacts")
 

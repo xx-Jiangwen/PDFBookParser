@@ -5,13 +5,12 @@ from __future__ import annotations
 import base64
 import ipaddress
 import json
-import math
 import re
 import socket
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ..config import Config
 from .backend import QueryInput, RecallHit

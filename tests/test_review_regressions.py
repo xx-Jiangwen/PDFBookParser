@@ -11,7 +11,7 @@ from unittest.mock import patch
 from pdfbookparser.config import Config
 from pdfbookparser.llm import ModelGateway, _parse_sse_stream
 from pdfbookparser.matcher import TitleMatcher
-from pdfbookparser.models import Block, PAGE_NON_TOC, PAGE_TOC, PageData, TocItem
+from pdfbookparser.models import PAGE_NON_TOC, PAGE_TOC, Block, PageData, TocItem
 from pdfbookparser.page_classifier import PageClassifier
 from pdfbookparser.pipeline import parse_pdf_book
 from pdfbookparser.toc import TocBuilder, _deduplicate_chunk_boundary

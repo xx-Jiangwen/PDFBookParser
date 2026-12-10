@@ -11,10 +11,14 @@ from ..config import Config
 from .store import (
     blob_to_vector,
     connect_database,
-    delete_book as sqlite_delete_book,
     json_dumps,
-    list_books as sqlite_list_books,
     vector_to_blob,
+)
+from .store import (
+    delete_book as sqlite_delete_book,
+)
+from .store import (
+    list_books as sqlite_list_books,
 )
 from .tokenizer import fts_query_tokens
 

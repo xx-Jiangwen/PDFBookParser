@@ -16,13 +16,13 @@ import json
 import sys
 from typing import Any, Dict, Optional
 
-from .version import __version__
 from .config import Config
 from .pipeline import parse_pdf_book
-from .retrieval.indexer import index_document, index_file
 from .retrieval.backend import create_backend, select_backend
+from .retrieval.indexer import index_document
 from .retrieval.search import get_toc, list_books, search
 from .retrieval.store import DEFAULT_DB
+from .version import __version__
 
 
 def build_parser() -> argparse.ArgumentParser:

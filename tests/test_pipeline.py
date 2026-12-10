@@ -10,8 +10,8 @@ import zipfile
 from io import BytesIO
 from unittest.mock import patch
 
-from pdfbookparser.backfill import build_content_sections
 from pdfbookparser.artifacts import render_backfill_md, render_toc_tree_md
+from pdfbookparser.backfill import build_content_sections
 from pdfbookparser.config import Config
 from pdfbookparser.mineru import normalize_mineru
 from pdfbookparser.models import (

@@ -1,17 +1,16 @@
 """Offline tests for tokenization, chunking, indexing and retrieval."""
 
 import json
-import math
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from pdfbookparser.config import Config
 from pdfbookparser.cli import build_retrieval_parser
-from pdfbookparser.retrieval.chunker import chunk_node_content
+from pdfbookparser.config import Config
 from pdfbookparser.retrieval.backend import SqliteBackend
+from pdfbookparser.retrieval.chunker import chunk_node_content
 from pdfbookparser.retrieval.indexer import index_document
 from pdfbookparser.retrieval.mcp_server import handle_message
 from pdfbookparser.retrieval.search import (

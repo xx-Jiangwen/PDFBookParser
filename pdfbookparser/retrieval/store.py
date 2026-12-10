@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import array
-import os
 import sqlite3
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 DEFAULT_DB = "output/index/library.db"
 

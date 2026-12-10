@@ -1,13 +1,13 @@
 """目录树构建。
 
-对应专利步骤 S40：文本 LLM 抽取 + 页面图像 VLM 抽取 + 提示词融合。
+目录构建：文本 LLM 抽取 + 页面图像 VLM 抽取 + 提示词融合。
 模型不可用时，使用目录文本的行级规则抽取作为降级路径。
 """
 
 from __future__ import annotations
 
-import re
 import logging
+import re
 from collections import Counter, defaultdict, deque
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 

@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import logging
 import os
@@ -35,27 +34,27 @@ import tempfile
 import time
 import traceback
 import uuid
-import zipfile
 import webbrowser
+import zipfile
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from email import policy
 from email.parser import BytesParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Sequence, Tuple
 from threading import Lock
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .config import Config
 from .llm import ModelGateway
 from .mineru import detect_format
 from .mineru_client import (
-    MineruUnavailable,
     mineru_configured,
     parse_pdf_with_mineru,
 )
 from .pipeline import parse_pdf_book
-from .retrieval.backend import create_backend, select_backend
+from .retrieval.backend import select_backend
 from .retrieval.search import get_toc, list_books, read_section, search
 from .retrieval.store import DEFAULT_DB
 from .version import __version__
