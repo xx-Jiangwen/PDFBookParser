@@ -318,6 +318,22 @@ class PromptCache:
             except (TypeError, ValueError):
                 return False
             return 0 <= score <= 2
+        if purpose.startswith("P3d T") and purpose.endswith("结构问题生成"):
+            value = parsed.get("question") or parsed.get("text")
+            return isinstance(value, str) and bool(value.strip())
+        if purpose.startswith("P3d T") and purpose.endswith("结构问题校验"):
+            return (
+                isinstance(parsed.get("answerable"), bool)
+                and isinstance(parsed.get("self_contained"), bool)
+                and isinstance(parsed.get("intent_valid"), bool)
+                and 1 <= int(parsed.get("specific") or 0) <= 3
+            )
+        if purpose == "P3d 结构问答判官":
+            try:
+                score = int(parsed.get("score"))
+            except (TypeError, ValueError):
+                return False
+            return 0 <= score <= 2
         return True
 
     def get_or_create(
