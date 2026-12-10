@@ -113,6 +113,7 @@ def estimate_route_tokens(
     model: str,
     dev_sample: int,
     test_sample: int,
+    answer_sample: int,
 ) -> Dict[str, Any]:
     """Estimate route prompts and exact cached route-prompt hits."""
     cache = RouterCache(config.router_cache_dir)
@@ -127,6 +128,7 @@ def estimate_route_tokens(
         selected = (
             stable_split_sample(available, dev_sample, "dev")
             + stable_split_sample(available, test_sample, "test")
+            + stable_sample(available, answer_sample)
         )
         for question in selected:
             questions[(book_id, question["text"])] = question
@@ -220,6 +222,7 @@ def estimate_evaluation_tokens(
     sample: int,
     refusal_sample: int,
     cache_dir: str,
+    skip_route_eval: bool = False,
 ) -> Dict[str, Any]:
     """Estimate uncached input tokens for the complete P3c evaluation."""
     route_estimate = estimate_route_tokens(
@@ -227,8 +230,9 @@ def estimate_evaluation_tokens(
         backend=backend,
         config=config,
         model=model,
-        dev_sample=route_dev_sample,
-        test_sample=route_test_sample,
+        dev_sample=0 if skip_route_eval else route_dev_sample,
+        test_sample=0 if skip_route_eval else route_test_sample,
+        answer_sample=sample,
     )
     gold_tokens = [
         estimate_tokens(str(question.get("gold_text") or ""))
@@ -940,6 +944,7 @@ def _evaluate_answer_task(
         "answerable": bool(result.get("answerable")),
         "forced_finish": bool(result.get("forced_finish")),
         "finish_reason": result.get("finish_reason"),
+        "compressions": int(result.get("compressions") or 0),
         "protocol_fallback": bool(result.get("protocol_fallback")),
         "steps": int(result.get("steps") or 0),
         "tokens": int(result.get("tokens") or 0),
@@ -1086,6 +1091,9 @@ def _agent_summary(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
                 ),
                 "forced_finish_rate": _mean(
                     row.get("forced_finish") for row in selected
+                ),
+                "mean_compressions": _mean(
+                    row.get("compressions") for row in selected
                 ),
                 "protocol_fallback_rate": _mean(
                     row.get("protocol_fallback") for row in selected
@@ -1402,6 +1410,8 @@ def render_agent_report(report: Mapping[str, Any]) -> str:
         % (report["sample"], report["question_count"]),
         "- Agent 累计输入 token 预算：%s"
         % report.get("agent_max_tokens", ""),
+        "- Agent 强制 finish 证据上限：%s 字符"
+        % report.get("agent_finish_evidence_chars", ""),
         "- 路由抽样：每本 dev %s / test %s；拒答抽样：每本 %s"
         % (
             report.get("route_dev_sample", ""),
@@ -1472,20 +1482,31 @@ def render_agent_report(report: Mapping[str, Any]) -> str:
             "",
         ]
     )
-    lines.extend(_route_table(report["route"]))
+    if report["route"].get("skipped"):
+        lines.extend(
+            [
+                "## P3c-1 目录路由",
+                "",
+                "本次三系统运行使用 `--skip-route-eval`，未重复路由研究；"
+                "路由结论以独立的 deepseek-v4.1-flash run 为准。",
+                "",
+            ]
+        )
+    else:
+        lines.extend(_route_table(report["route"]))
     lines.extend(
         [
             "## P3c-3 三系统对比",
             "",
-            "| 系统 | 书 | 题数 | 证据命中 | verified | partial | 答案分 | 平均步数 | 强制结束 | P50 | P95 |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| 系统 | 书 | 题数 | 证据命中 | verified | partial | 答案分 | 平均步数 | 强制结束 | 平均压缩 | P50 | P95 |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for system in ("S1", "S2", "S3"):
         for book_id in sorted(summary.get(system, {})):
             row = summary[system][book_id]
             lines.append(
-                "| %s | %s | %d | %.4f | %.4f | %.4f | %.4f | %.2f | %.4f | %.1f | %.1f |"
+                "| %s | %s | %d | %.4f | %.4f | %.4f | %.4f | %.2f | %.4f | %.2f | %.1f | %.1f |"
                 % (
                     system,
                     book_id,
@@ -1496,6 +1517,7 @@ def render_agent_report(report: Mapping[str, Any]) -> str:
                     row["answer_score"],
                     row["average_steps"],
                     row["forced_finish_rate"],
+                    row["mean_compressions"],
                     row["p50_ms"],
                     row["p95_ms"],
                 )
@@ -1709,6 +1731,7 @@ def run_agent_evaluation(
     refusal_sample: int = 10,
     max_tokens: int = 900000,
     dry_run: bool = False,
+    skip_route_eval: bool = False,
     prior_route_cache_model: str = "",
     prior_route_cache_count: int = 0,
     assume_tools_supported: bool = False,
@@ -1726,6 +1749,7 @@ def run_agent_evaluation(
         sample=sample,
         refusal_sample=refusal_sample,
         cache_dir=cache_dir,
+        skip_route_eval=skip_route_eval,
     )
     if dry_run:
         return {
@@ -1735,6 +1759,7 @@ def run_agent_evaluation(
             "route_dev_sample": route_dev_sample,
             "route_test_sample": route_test_sample,
             "refusal_sample": refusal_sample,
+            "skip_route_eval": skip_route_eval,
             "token_estimate": token_estimate,
             "within_budget": (
                 token_estimate["estimated_new_tokens"] <= max_tokens
@@ -1776,27 +1801,34 @@ def run_agent_evaluation(
         raise QuotaExceeded(
             "模型不可用或额度耗尽；PARTIAL=%s" % path
         )
-    try:
-        route = evaluate_route_retrieval(
-            datasets,
-            backend=backend,
-            gateway=gateway,
-            bootstrap_iterations=bootstrap_iterations,
-            seed=seed,
-            route_workers=route_workers,
-            dev_sample=route_dev_sample,
-            test_sample=route_test_sample,
-        )
-    except QuotaExceeded as exc:
-        path = _write_partial_report(
-            output_dir,
-            model=config.llm_model,
-            stage="routing",
-            token_estimate=token_estimate,
-            call_records=gateway.call_records,
-            reason=str(exc),
-        )
-        raise QuotaExceeded("%s；PARTIAL=%s" % (exc, path))
+    if skip_route_eval:
+        route = {
+            "skipped": True,
+            "reason": "--skip-route-eval",
+            "rows": [],
+        }
+    else:
+        try:
+            route = evaluate_route_retrieval(
+                datasets,
+                backend=backend,
+                gateway=gateway,
+                bootstrap_iterations=bootstrap_iterations,
+                seed=seed,
+                route_workers=route_workers,
+                dev_sample=route_dev_sample,
+                test_sample=route_test_sample,
+            )
+        except QuotaExceeded as exc:
+            path = _write_partial_report(
+                output_dir,
+                model=config.llm_model,
+                stage="routing",
+                token_estimate=token_estimate,
+                call_records=gateway.call_records,
+                reason=str(exc),
+            )
+            raise QuotaExceeded("%s；PARTIAL=%s" % (exc, path))
     try:
         agent = evaluate_agent_systems(
             datasets,
@@ -1918,6 +1950,7 @@ def run_agent_evaluation(
         },
         "sample": sample,
         "agent_max_tokens": config.agent_max_tokens,
+        "agent_finish_evidence_chars": config.agent_finish_evidence_chars,
         "route_dev_sample": route_dev_sample,
         "route_test_sample": route_test_sample,
         "refusal_sample": refusal_sample,
@@ -2013,6 +2046,7 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--route-test-sample", type=int, default=40)
     parser.add_argument("--max-tokens", type=int, default=900000)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-route-eval", action="store_true")
     parser.add_argument("--seed", type=int, default=20261209)
     parser.add_argument("--bootstrap-iterations", type=int, default=2000)
     parser.add_argument("--route-workers", type=int, default=4)
@@ -2102,6 +2136,7 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
             refusal_sample=max(0, args.refusal_sample),
             max_tokens=max(1, args.max_tokens),
             dry_run=args.dry_run,
+            skip_route_eval=args.skip_route_eval,
             prior_route_cache_model=args.prior_route_cache_model,
             prior_route_cache_count=max(
                 0,

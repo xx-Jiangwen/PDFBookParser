@@ -135,11 +135,27 @@ class AgentEvaluationProtocolTest(unittest.TestCase):
                 refusal_sample=10,
                 cache_dir=str(Path(temporary) / "prompt"),
             )
+            skipped = estimate_evaluation_tokens(
+                [dataset],
+                backend=backend,
+                config=config,
+                model="fake",
+                route_dev_sample=30,
+                route_test_sample=40,
+                sample=20,
+                refusal_sample=10,
+                cache_dir=str(Path(temporary) / "prompt"),
+                skip_route_eval=True,
+            )
             self.assertEqual(first["route_cache_hits"], 0)
             self.assertGreater(second["route_cache_hits"], 0)
             self.assertLess(
                 second["estimated_new_tokens"],
                 first["estimated_new_tokens"],
+            )
+            self.assertLess(
+                skipped["route_questions"],
+                first["route_questions"],
             )
 
     def test_dry_run_makes_no_gateway_calls_or_output(self):
@@ -254,6 +270,7 @@ class AgentEvaluationProtocolTest(unittest.TestCase):
             },
             "sample": 20,
             "agent_max_tokens": 12000,
+            "agent_finish_evidence_chars": 6000,
             "question_count": 40,
             "tools_probe": {"native_tools_supported": False},
             "token_estimate": {
@@ -302,6 +319,7 @@ class AgentEvaluationProtocolTest(unittest.TestCase):
                             "answer_score": 0,
                             "average_steps": 1,
                             "forced_finish_rate": 0,
+                            "mean_compressions": 0,
                             "p50_ms": 1,
                             "p95_ms": 1,
                         }
