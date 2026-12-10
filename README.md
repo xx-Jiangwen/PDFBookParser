@@ -367,6 +367,31 @@ run 2 的 S3 强制结束率由 0.2333 降到 0.0333，答案分由 1.5667 升�
 1.6667。两次都只有 15 题/本，bootstrap 区间很宽，不能把差异解释为
 稳定总体提升。
 
+P3d 将评测扩展到需要目录结构或跨节综合的问题。`eval structqa` 会从
+目录树生成子节列举、章节定位、计数和首次出现题，并让同一模型生成、
+校验跨范围题和比较题；比较 S1、S1-toc、路由 RAG、Agent 和确定性自适
+应策略。`hybrid_rerank` 对 hybrid 前 N 条候选调用可配置的 DashScope
+重排模型，失败自动回退，CLI、HTTP、MCP 和 Agent search 都可显式使用。
+真实评测必须先运行 `--dry-run`，确认统一模型和 token 预算后再调用接口：
+
+```bash
+python3 -m pdfbookparser eval structqa gen \
+  --book-id physics-1 \
+  --book-id shiji-selected \
+  --config config.local.json
+
+python3 -m pdfbookparser eval structqa run \
+  --dataset output/eval/structqa/datasets/<date>/physics-1.qa.json \
+            output/eval/structqa/datasets/<date>/shiji-selected.qa.json \
+  --p3b-dataset output/eval/retrieval/physics-1.qa.json \
+                output/eval/retrieval/shiji-selected.qa.json \
+  --config config.local.json \
+  --dry-run
+```
+
+题型、金标、自动评分、重排决策和 S4 路由规则见
+[检索评测说明](docs/检索评测说明.md)与[检索设计](docs/检索设计.md)。
+
 MCP stdio 服务：
 
 ```bash
