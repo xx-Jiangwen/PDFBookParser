@@ -1732,6 +1732,7 @@ def run_agent_evaluation(
     max_tokens: int = 900000,
     dry_run: bool = False,
     skip_route_eval: bool = False,
+    allow_over_estimate: bool = False,
     prior_route_cache_model: str = "",
     prior_route_cache_count: int = 0,
     assume_tools_supported: bool = False,
@@ -1764,14 +1765,19 @@ def run_agent_evaluation(
             "within_budget": (
                 token_estimate["estimated_new_tokens"] <= max_tokens
             ),
+            "allow_over_estimate": allow_over_estimate,
         }
-    if token_estimate["estimated_new_tokens"] > max_tokens:
+    if (
+        token_estimate["estimated_new_tokens"] > max_tokens
+        and not allow_over_estimate
+    ):
         raise ValueError(
             "预计新增 %d tokens，超过 --max-tokens=%d；"
             "请减小 --sample、--route-dev-sample、"
             "--route-test-sample 或 --refusal-sample"
             % (token_estimate["estimated_new_tokens"], max_tokens)
         )
+    token_estimate["allow_over_estimate"] = allow_over_estimate
     out.mkdir(parents=True, exist_ok=True)
     (out / "traces").mkdir(parents=True, exist_ok=True)
     if assume_tools_supported:
@@ -2047,6 +2053,7 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--max-tokens", type=int, default=900000)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--skip-route-eval", action="store_true")
+    parser.add_argument("--allow-over-estimate", action="store_true")
     parser.add_argument("--seed", type=int, default=20261209)
     parser.add_argument("--bootstrap-iterations", type=int, default=2000)
     parser.add_argument("--route-workers", type=int, default=4)
@@ -2137,6 +2144,7 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
             max_tokens=max(1, args.max_tokens),
             dry_run=args.dry_run,
             skip_route_eval=args.skip_route_eval,
+            allow_over_estimate=args.allow_over_estimate,
             prior_route_cache_model=args.prior_route_cache_model,
             prior_route_cache_count=max(
                 0,
@@ -2156,6 +2164,9 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
                         "refusal_sample": report["refusal_sample"],
                         "token_estimate": report["token_estimate"],
                         "within_budget": report["within_budget"],
+                        "allow_over_estimate": report[
+                            "allow_over_estimate"
+                        ],
                     },
                     ensure_ascii=False,
                     indent=2,

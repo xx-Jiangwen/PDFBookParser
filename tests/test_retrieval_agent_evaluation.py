@@ -196,8 +196,10 @@ class AgentEvaluationProtocolTest(unittest.TestCase):
                 refusal_sample=10,
                 max_tokens=100000,
                 dry_run=True,
+                allow_over_estimate=True,
             )
             self.assertTrue(result["dry_run"])
+            self.assertTrue(result["allow_over_estimate"])
             self.assertFalse(output.exists())
 
     def test_failed_p3c_shapes_are_not_cacheable(self):
