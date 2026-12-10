@@ -1,5 +1,56 @@
 # PDF Book Parser
 
+[![CI](https://github.com/xx-Jiangwen/PDFBookParser/actions/workflows/ci.yml/badge.svg)](https://github.com/xx-Jiangwen/PDFBookParser/actions/workflows/ci.yml)
+
+## 30 秒看懂
+
+结构感知的长文档解析、检索与问答：MinerU → 目录树 → ES 混合检索 → MCP / 带引用 Agent。
+
+```mermaid
+flowchart LR
+  subgraph Parse["解析链路"]
+    P1[页分类] --> P2[目录抽取]
+    P2 --> P3[标题匹配]
+    P3 --> P4[内容回填]
+  end
+  subgraph Retrieval["检索与问答链路"]
+    R1[ES BM25 + KNN] --> R2[客户端 RRF]
+    R2 --> R3[层级上下文]
+    R3 --> R4[MCP / Agent / HTTP]
+  end
+  P4 --> R1
+```
+
+| 项目 | 当前真实结果 |
+|---|---|
+| ES BM25 修复 | 史记节 R@3：0.185 → 0.926 |
+| 检索测试集节 R@3 | BM25 0.878；vector 0.952；hybrid 0.942；hybrid_hier 0.942 |
+| P3c 证据命中 | S1 0.867；S2 0.867；S3 0.900 |
+| P3c 引用校验 | S3 verified 0.958，partial 0.021 |
+| 强制结束修复 | S3 0.233 → 0.033 |
+| 跨书拒答 | S1 / S2 / S3 均为 1.000 |
+
+以上真实评测使用合成问答，均未完成人工审核；P3c 每本书只有 15 道测试题，
+置信区间较宽。
+
+### 评测诚实性
+
+- 检索评测固定划分开发集与测试集，参数只在开发集选择。
+- 章节层级重排和目录路由未带来稳定提升，已分别回退为等价 `hybrid` 与工具模式。
+- P3c 路由结论来自 deepseek-v4.1-flash，主三系统结论来自 qwen3.8-27b，不能拼成同一模型结论。
+
+### 快速开始
+
+```bash
+python3 -m pdfbookparser --input content_list_v2.json --pdf book.pdf --output output/book.json
+python3 -m pdfbookparser index --input output/book.json --book-id book --config config.local.json
+python3 -m pdfbookparser retrieval ask "核心概念是什么" --book-id book --config config.local.json
+```
+
+更多配置、离线解析、Docker、检索和评测说明见下文与 [docs](docs/)。
+
+## 项目说明
+
 把 PDF 的 MinerU 解析结果还原成「以 PDF 为根节点、章节逐级嵌套」的结构化 JSON。
 
 本项目围绕目录驱动的 PDF 书籍结构化持续开展工程探索与创新：结合版面信息、多模态模型和语义匹配，还原可追溯、可核验的章节结构，并为后续长文档检索提供结构基础。技术路线与实现细节见 [技术实现方案](docs/技术实现方案.md)，后续计划见 [开发路线图](docs/开发路线图.md)。
@@ -388,13 +439,32 @@ Elasticsearch 配置：
 - `es_use_proxy` / `PDFBP_ES_USE_PROXY`：`auto`、`true`、`false`。默认 `auto` 时，`localhost`、回环地址和私有网段会显式绕过系统代理，公网地址仍尊重系统/环境代理；也可以用 CLI `--es-use-proxy` 强制覆盖。
 - `retrieval_backend` / `PDFBP_RETRIEVAL_BACKEND`：默认 `es`
 
-启动独立开发 ES：
+一键启动应用与独立开发 ES：
 
 ```bash
-docker compose -f docker-compose.yml up -d
+cp config.example.json config.local.json
+docker compose up --build
 ```
 
-Compose 使用 `pdfbookparser-elasticsearch` 服务与 `pdfbookparser-es-data` 卷。若 9200 已被其他项目占用，不要再启动该 compose；可直接复用已有 ES，但 PDFBookParser 只会读写 `pdfbp_*` 索引。未安装 `analysis-ik` 时自动使用内置 cjk 分析器。
+应用只映射到 `127.0.0.1:8765`，不会暴露到局域网。Compose 使用
+`pdfbookparser-elasticsearch` 服务与 `pdfbookparser-es-data` 卷；
+`config.local.json` 以只读方式挂载。若 9200 已被其他项目占用，不要再
+启动完整 compose，可只运行 app 并连接已有 ES：
+
+```bash
+docker build -t pdfbookparser .
+docker run --rm -p 127.0.0.1:8765:8765 \
+  -v "$PWD/output:/app/output" \
+  -v "$PWD/config.local.json:/app/config.local.json:ro" \
+  -e PDFBP_ES_URL=http://host.docker.internal:9200 \
+  pdfbookparser python -m pdfbookparser.server \
+  --host 0.0.0.0 --port 8765 \
+  --config /app/config.local.json --online
+```
+
+Linux 若没有 `host.docker.internal`，请把它替换为宿主机可从容器访问的
+地址。容器内服务监听 `0.0.0.0:8765`，宿主机仍应只映射到
+`127.0.0.1`。未安装 `analysis-ik` 时自动使用内置 cjk 分析器。
 
 把已有 SQLite 索引迁移到 ES，不重新调用 Embedding：
 
