@@ -179,6 +179,35 @@ class EvaluationMetricsTest(unittest.TestCase):
         self.assertEqual(section_fill["extra_nodes"], 0)
         self.assertEqual(report["runs"][0]["errors"]["extra_sections"], [])
 
+    def test_outline_only_entries_are_excluded_unless_requested(self):
+        raw_gold = json.loads(
+            (_FIXTURES / "gold.json").read_text(encoding="utf-8")
+        )
+        raw_gold["entries"][0]["outline_only"] = True
+        default_report = evaluate_runs(
+            raw_gold,
+            [str(_FIXTURES / "result.json")],
+            allow_draft=True,
+        )
+        included_report = evaluate_runs(
+            raw_gold,
+            [str(_FIXTURES / "result.json")],
+            allow_draft=True,
+            include_outline_only=True,
+        )
+        self.assertEqual(
+            default_report["runs"][0]["entry_extraction"]["expected"],
+            2,
+        )
+        self.assertEqual(
+            default_report["gold"]["outline_only_excluded"],
+            1,
+        )
+        self.assertEqual(
+            included_report["runs"][0]["entry_extraction"]["expected"],
+            3,
+        )
+
 
 class EvaluationDraftTest(unittest.TestCase):
     def test_draft_and_review_markdown(self):

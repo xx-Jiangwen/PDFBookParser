@@ -156,14 +156,19 @@ def validate_gold(gold: Dict[str, Any]) -> Dict[str, Any]:
         level = _int_or_none(entry.get("level"))
         if level is None or level < 1:
             raise ValueError("entries[%d] 的 level 必须为正整数" % index)
-        normalized_entries.append(
-            {
-                "title": title.strip(),
-                "level": level,
-                "printed_page": _int_or_none(entry.get("printed_page")),
-                "pdf_page": _int_or_none(entry.get("pdf_page")),
-            }
-        )
+        normalized_entry = {
+            "title": title.strip(),
+            "level": level,
+            "printed_page": _int_or_none(entry.get("printed_page")),
+            "pdf_page": _int_or_none(entry.get("pdf_page")),
+        }
+        if "level_source" in entry:
+            normalized_entry["level_source"] = str(
+                entry.get("level_source") or "outline"
+            )
+        if "outline_only" in entry:
+            normalized_entry["outline_only"] = bool(entry.get("outline_only"))
+        normalized_entries.append(normalized_entry)
         for key in ("printed_page", "pdf_page"):
             value = normalized_entries[-1][key]
             if value is not None and value < 1:
@@ -498,10 +503,18 @@ def _section_matches(left: Dict[str, Any], right: Dict[str, Any]) -> bool:
     )
 
 
-def evaluate_run(gold: Dict[str, Any], run: Dict[str, Any]) -> Dict[str, Any]:
+def evaluate_run(
+    gold: Dict[str, Any],
+    run: Dict[str, Any],
+    include_outline_only: bool = False,
+) -> Dict[str, Any]:
     document = run["document"]
     predicted_entries, predicted_sections = extract_result_nodes(document)
-    gold_entries = gold["entries"]
+    gold_entries = [
+        entry
+        for entry in gold["entries"]
+        if include_outline_only or not entry.get("outline_only")
+    ]
     pairs = align_sequences(gold_entries, predicted_entries, _entry_matches)
     gold_used = {left for left, _ in pairs}
     predicted_used = {right for _, right in pairs}
@@ -700,6 +713,7 @@ def evaluate_runs(
     gold: Dict[str, Any],
     run_paths: Sequence[str],
     allow_draft: bool = False,
+    include_outline_only: bool = False,
 ) -> Dict[str, Any]:
     gold = validate_gold(gold)
     if not gold["reviewed"] and not allow_draft:
@@ -708,9 +722,16 @@ def evaluate_runs(
             "或显式使用 --allow-draft。"
         )
     runs = [
-        evaluate_run(gold, resolve_run(path))
+        evaluate_run(
+            gold,
+            resolve_run(path),
+            include_outline_only=include_outline_only,
+        )
         for path in run_paths
     ]
+    outline_only = sum(
+        bool(entry.get("outline_only")) for entry in gold["entries"]
+    )
     return {
         "metric_version": 1,
         "gold": {
@@ -718,8 +739,13 @@ def evaluate_runs(
             "reviewed": gold["reviewed"],
             "reviewer_notes": gold["reviewer_notes"],
             "sections_declared": gold["sections_declared"],
+            "entry_count": len(gold["entries"]),
+            "outline_only_excluded": (
+                0 if include_outline_only else outline_only
+            ),
         },
         "draft_based": not gold["reviewed"],
+        "include_outline_only": include_outline_only,
         "notes": [
             "草稿从 online-vlm 自动生成时，online-vlm 自身接近满分是预期结果，不能单独证明其正确性。"
         ] if not gold["reviewed"] else [],
@@ -857,8 +883,14 @@ def write_evaluation_report(
     run_paths: Sequence[str],
     output_dir: str,
     allow_draft: bool = False,
+    include_outline_only: bool = False,
 ) -> Dict[str, Any]:
-    report = evaluate_runs(gold, run_paths, allow_draft=allow_draft)
+    report = evaluate_runs(
+        gold,
+        run_paths,
+        allow_draft=allow_draft,
+        include_outline_only=include_outline_only,
+    )
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "report.json").write_text(
@@ -885,12 +917,26 @@ def build_eval_parser() -> argparse.ArgumentParser:
     draft.add_argument("--out", help="金标 JSON；默认写入 --gold-dir/<book-id>.json")
     draft.add_argument("--gold-dir", default=str(DEFAULT_GOLD_DIR))
 
+    outline = subparsers.add_parser(
+        "draft-from-outline",
+        help="从 PDF 书签生成金标草稿",
+    )
+    outline.add_argument("--pdf", required=True, help="原始 PDF")
+    outline.add_argument("--book-id", required=True)
+    outline.add_argument("--out", help="金标 JSON；默认写入 --gold-dir/<book-id>.json")
+    outline.add_argument("--gold-dir", default=str(DEFAULT_GOLD_DIR))
+
     run = subparsers.add_parser("run", help="对已有解析结果计算指标")
     run.add_argument("--gold", help="金标 JSON")
     run.add_argument("--book-id", help="未提供 --gold 时按 gold-dir 查找")
     run.add_argument("--gold-dir", default=str(DEFAULT_GOLD_DIR))
     run.add_argument("--runs", nargs="+", required=True, help="JSON 或 .artifacts 目录")
     run.add_argument("--allow-draft", action="store_true")
+    run.add_argument(
+        "--include-outline-only",
+        action="store_true",
+        help="把标为 outline_only 的封面、版权页等前置内容纳入条目评分",
+    )
     run.add_argument("--out", required=True, help="报告输出目录")
     return parser
 
@@ -923,6 +969,36 @@ def eval_main(argv: Optional[Sequence[str]] = None) -> int:
             ))
             return 0
 
+        if args.command == "draft-from-outline":
+            from .outline_gold import write_outline_gold
+
+            output_path = args.out or os.path.join(
+                args.gold_dir,
+                args.book_id + ".json",
+            )
+            gold, review_path = write_outline_gold(
+                args.pdf,
+                args.book_id,
+                output_path,
+            )
+            print(json.dumps(
+                {
+                    "book_id": gold["book_id"],
+                    "entries": len(gold["entries"]),
+                    "derived_levels": gold["outline_summary"][
+                        "derived_levels"
+                    ],
+                    "outline_only": gold["outline_summary"]["outline_only"],
+                    "toc_pdf_pages": gold["toc_pdf_pages"],
+                    "reviewed": gold["reviewed"],
+                    "gold": output_path,
+                    "review": review_path,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ))
+            return 0
+
         gold_path = args.gold
         if not gold_path:
             if not args.book_id:
@@ -934,6 +1010,7 @@ def eval_main(argv: Optional[Sequence[str]] = None) -> int:
             args.runs,
             args.out,
             allow_draft=args.allow_draft,
+            include_outline_only=args.include_outline_only,
         )
         print(json.dumps(
             {
