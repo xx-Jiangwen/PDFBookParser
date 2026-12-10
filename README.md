@@ -333,7 +333,7 @@ python3 -m pdfbookparser retrieval ask "牛顿第二定律的内容是什么" \
   --backend es
 ```
 
-本地真实运行的一条输出（省略了后续明细）：
+本地真实运行的一条 CLI 输出（省略了后续明细）：
 
 ```text
 答案：根据教材第四章第3节"牛顿第二定律"，牛顿第二定律的内容是：
@@ -344,6 +344,21 @@ python3 -m pdfbookparser retrieval ask "牛顿第二定律的内容是什么" \
 ```
 
 Agent 的每个观察按 `agent_observation_chars` 截断，已读证据表每步放回 system 上下文；同一节点和页码范围重复读取只返回提示。`agent_max_steps` 与 `agent_max_tokens` 到达上限时会额外发起一次只允许 `finish` 的模型调用，并要求模型只基于已读证据作答；调用失败则 `answerable=false`。非评测 CLI 和 `/api/ask` 的 trace 默认写入 `output/traces/agent/`。没有证据时拒答。引用由确定性代码检查正文子串、字二元组覆盖率和页码范围；未通过的引用保留但明确标为 `partial` 或 `unverified`。
+
+2026-12-10 的小样本评测使用 `deepseek-v4.1-flash`，`agent_max_tokens`
+设为 12000，每本书 15 道测试题、每本 5 道跨书拒答题：
+
+| 系统 | 证据命中 | 判官均分（0–2） | 强制结束率 |
+|---|---:|---:|---:|
+| S1 单次 RAG | 0.9333 | 1.8333 | 0 |
+| S2 路由 RAG | 0.8667 | 1.7667 | 0 |
+| S3 ReAct Agent | 0.9333 | 1.5667 | 0.2333 |
+
+目录路由测试集 route_hit@1/3/5 为 0.7333/0.8000/0.8167；开发集选择
+k=3，但测试集 `route_hybrid_k3` 的节 R@3 为 0.900，低于 `hybrid` 的
+0.9333，95% CI 为 [-0.1167, 0.0500]，因此默认检索仍保持 `hybrid`。
+三系统正确拒答率均为 1.0。该结果仅来自 15 题/本，置信区间较宽，
+不能推广为稳定结论。
 
 MCP stdio 服务：
 
