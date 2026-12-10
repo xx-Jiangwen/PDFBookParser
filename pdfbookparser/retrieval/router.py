@@ -207,9 +207,16 @@ def _constrain_nodes(
     rows = parsed.get("nodes") if isinstance(parsed, dict) else None
     if not isinstance(rows, list):
         return [], [], []
-    by_title = {}
+    titles: Dict[str, List[Mapping[str, Any]]] = {}
     for node in nodes.values():
-        by_title.setdefault(normalize_title(str(node.get("title") or "")), node)
+        title = normalize_title(str(node.get("title") or ""))
+        if title:
+            titles.setdefault(title, []).append(node)
+    by_title = {
+        title: values[0]
+        for title, values in titles.items()
+        if len(values) == 1
+    }
     valid = []
     invalid = []
     corrected = []
@@ -379,7 +386,17 @@ def route(
         cache=cache,
     )
     if not isinstance(second, dict):
-        result.warnings.append("两级路由第二阶段失败")
+        result.nodes = branch_nodes
+        try:
+            result.confidence = max(
+                0.0,
+                min(1.0, float(first.get("confidence") or 0.0)),
+            )
+        except (TypeError, ValueError):
+            result.confidence = 0.0
+        result.warnings.append(
+            "两级路由第二阶段失败，已回退第一阶段分支"
+        )
         return result
     selected, invalid, corrected = _constrain_nodes(
         second,
@@ -397,5 +414,15 @@ def route(
         result.confidence = 0.0
     result.nodes = selected
     if not result.nodes:
-        result.warnings.append("两级路由结果全部非法，已回退全书检索")
+        result.nodes = branch_nodes
+        try:
+            result.confidence = max(
+                0.0,
+                min(1.0, float(first.get("confidence") or 0.0)),
+            )
+        except (TypeError, ValueError):
+            result.confidence = 0.0
+        result.warnings.append(
+            "两级路由第二阶段无合法节点，已回退第一阶段分支"
+        )
     return result

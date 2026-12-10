@@ -211,6 +211,38 @@ def _rank_map(hits: Sequence[RecallHit]) -> Dict[str, int]:
     }
 
 
+def _drop_nested_routed_nodes(
+    nodes: Sequence[Mapping[str, Any]],
+    hierarchy: Mapping[str, Mapping[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    selected_ids = {
+        str(node["node_id"])
+        for node in nodes
+    }
+    kept = []
+    dropped = []
+    for node in nodes:
+        node_id = str(node["node_id"])
+        parent = str(
+            hierarchy.get(node_id, {}).get("parent_id") or ""
+        )
+        has_selected_ancestor = False
+        seen = set()
+        while parent and parent not in seen:
+            if parent in selected_ids:
+                has_selected_ancestor = True
+                break
+            seen.add(parent)
+            parent = str(
+                hierarchy.get(parent, {}).get("parent_id") or ""
+            )
+        if has_selected_ancestor:
+            dropped.append(node_id)
+        else:
+            kept.append(dict(node))
+    return kept, dropped
+
+
 def _query_vector(gateway: Optional[Any], query: str) -> Optional[List[float]]:
     if gateway is None:
         return None
@@ -441,6 +473,13 @@ def search(
                 fallback["route"] = routed.to_dict()
                 fallback.setdefault("warnings", []).extend(response["warnings"])
                 return fallback
+            all_nodes = store.get_all_nodes(book_ids)
+            routed_nodes, dropped_nested = _drop_nested_routed_nodes(
+                routed.nodes,
+                all_nodes,
+            )
+            route_payload = routed.to_dict()
+            route_payload["dropped_nested_nodes"] = dropped_nested
             common = dict(
                 db=db,
                 query=query,
@@ -464,7 +503,7 @@ def search(
             )
             scoped_results = [
                 search(scope_node_id=node["node_id"], **common)
-                for node in routed.nodes
+                for node in routed_nodes
             ]
             if mode == "route_only" and not any(
                 result.get("hits") for result in scoped_results
@@ -475,7 +514,7 @@ def search(
                 )
                 fallback["mode"] = mode
                 fallback["mode_resolved"] = "hybrid"
-                fallback["route"] = routed.to_dict()
+                fallback["route"] = route_payload
                 fallback["warnings"] = response["warnings"] + routed.warnings
                 fallback["warnings"].append("路由子树没有命中，已回退为 hybrid")
                 return fallback
@@ -483,7 +522,7 @@ def search(
                 response=response,
                 global_result=global_result,
                 scoped_results=scoped_results,
-                route_result=routed.to_dict(),
+                route_result=route_payload,
                 mode=mode,
                 top_k=top_k,
                 max_per_node=effective.max_per_node,

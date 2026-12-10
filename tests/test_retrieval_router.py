@@ -152,6 +152,71 @@ class RouterTest(unittest.TestCase):
             self.assertEqual(len(gateway.prompts), 2)
             self.assertIn("牛顿定律", gateway.prompts[1][1]["content"])
 
+    def test_duplicate_title_is_not_silently_corrected(self):
+        backend = FakeTocBackend()
+        backend.nodes["book:2"]["title"] = "小结"
+        backend.nodes["book:2"]["path"] = ["小结"]
+        backend.nodes["book:3"] = {
+            **backend.nodes["book:2"],
+            "node_id": "book:3",
+            "seq": 4,
+            "path": ["附录", "小结"],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Config(router_cache_dir=temporary)
+            gateway = FakeRouterGateway(
+                [
+                    {
+                        "nodes": [{"node_id": "小结", "reason": "重名"}],
+                        "confidence": 0.9,
+                    }
+                ],
+                config,
+            )
+            result = route(
+                "小结",
+                "book",
+                backend=backend,
+                gateway=gateway,
+                config=config,
+                k=3,
+            )
+            self.assertEqual(result.nodes, [])
+            self.assertEqual(result.invalid_ids, ["小结"])
+
+    def test_second_stage_failure_falls_back_to_first_branch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Config(
+                router_cache_dir=temporary,
+                router_max_toc_chars=45,
+            )
+            gateway = FakeRouterGateway(
+                [
+                    {
+                        "nodes": [{"node_id": "book:1", "reason": "力学"}],
+                        "confidence": 0.8,
+                    },
+                    {
+                        "nodes": [{"node_id": "bad", "reason": "非法"}],
+                        "confidence": 0.9,
+                    },
+                ],
+                config,
+            )
+            result = route(
+                "牛顿定律",
+                "book",
+                backend=FakeTocBackend(),
+                gateway=gateway,
+                config=config,
+                k=3,
+            )
+            self.assertEqual(result.nodes[0]["node_id"], "book:1")
+            self.assertAlmostEqual(result.confidence, 0.8)
+            self.assertTrue(
+                any("第一阶段分支" in warning for warning in result.warnings)
+            )
+
     def test_all_invalid_returns_empty_and_falls_back(self):
         with tempfile.TemporaryDirectory() as temporary:
             db = str(Path(temporary) / "library.db")
@@ -170,6 +235,9 @@ class RouterTest(unittest.TestCase):
                         "confidence": 0.9,
                     }
                 ]
+            )
+            gateway.config.router_cache_dir = str(
+                Path(temporary) / "router-cache"
             )
             result = search(
                 db,
@@ -206,6 +274,43 @@ class RouterTest(unittest.TestCase):
                     self.assertEqual(result["mode"], mode)
                     self.assertEqual(result["mode_resolved"], "hybrid")
                     self.assertTrue(result["hits"])
+
+    def test_route_hybrid_drops_nested_routed_nodes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            db = str(Path(temporary) / "library.db")
+            document = json.loads(_FIXTURE.read_text(encoding="utf-8"))
+            index_document(
+                document,
+                source_json=str(_FIXTURE),
+                db_path=db,
+                book_id="synthetic",
+                no_embed=True,
+            )
+            gateway = FakeEmbeddingGateway(
+                [
+                    {
+                        "nodes": [
+                            {"node_id": "synthetic:1", "reason": "父节点"},
+                            {"node_id": "synthetic:2", "reason": "子节点"},
+                        ],
+                        "confidence": 0.9,
+                    }
+                ]
+            )
+            gateway.config.router_cache_dir = str(
+                Path(temporary) / "router-cache"
+            )
+            result = search(
+                db,
+                "牛顿定律",
+                mode="route_hybrid",
+                book_ids=["synthetic"],
+                gateway=gateway,
+            )
+            self.assertIn(
+                "synthetic:2",
+                result["route"]["dropped_nested_nodes"],
+            )
 
     def test_compact_toc_subtree_uses_parent_links(self):
         compact = compact_toc(
