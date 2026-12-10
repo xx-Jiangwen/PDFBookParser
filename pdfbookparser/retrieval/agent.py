@@ -140,6 +140,9 @@ FINISH_TOOL = next(
     for tool in TOOLS
     if tool["function"]["name"] == "finish"
 )
+_TOOL_SCHEMA_TOKENS = estimate_tokens(
+    json.dumps(TOOLS, ensure_ascii=False)
+)
 
 
 def _normalize_text(value: str) -> str:
@@ -262,10 +265,14 @@ class RetrievalAgent:
         self.protocol = protocol
         self.trace_dir = trace_dir
         self.evidence: Dict[str, Dict[str, Any]] = {}
+        self.evidence_hits: Dict[str, int] = {}
+        self.evidence_recency: Dict[str, int] = {}
+        self._evidence_clock = 0
         self.seen_reads = set()
         self.transcript: List[Dict[str, Any]] = []
         self.steps_detail: List[Dict[str, Any]] = []
         self.action_count = 0
+        self.compressions = 0
         self.tokens = 0
         self.llm_calls = 0
         self.trace_path: Optional[str] = None
@@ -278,15 +285,36 @@ class RetrievalAgent:
         force_reason = ""
         final: Optional[Dict[str, Any]] = None
         for step_number in range(1, self.config.agent_max_steps + 1):
-            projected_tokens = sum(
-                estimate_tokens(str(message.get("content") or ""))
-                for message in self._messages(question, book_id)
+            projected_tokens = self._input_tokens(
+                self._messages(question, book_id),
+                protocol,
             )
-            if (
-                self.tokens >= self.config.agent_max_tokens
-                or self.tokens + projected_tokens
+            finish_reserve = self._input_tokens(
+                self._forced_finish_messages(question),
+                protocol,
+            )
+            over_budget = (
+                self.tokens + projected_tokens + finish_reserve
                 > self.config.agent_max_tokens
-            ):
+            )
+            if over_budget and self._compress_transcript():
+                projected_tokens = self._input_tokens(
+                    self._messages(question, book_id),
+                    protocol,
+                )
+                self._trace(
+                    {
+                        "type": "compression",
+                        "step": step_number,
+                        "compressions": self.compressions,
+                        "tokens": self.tokens,
+                    }
+                )
+                over_budget = (
+                    self.tokens + projected_tokens + finish_reserve
+                    > self.config.agent_max_tokens
+                )
+            if self.tokens >= self.config.agent_max_tokens or over_budget:
                 force_reason = "累计输入 token 预算用尽"
                 final = self._forced_finish(
                     question,
@@ -379,6 +407,7 @@ class RetrievalAgent:
                 "protocol_fallback": bool(
                     self.protocol == "auto" and protocol == "json"
                 ),
+                "compressions": self.compressions,
             }
         )
         if final["protocol_fallback"]:
@@ -436,6 +465,44 @@ class RetrievalAgent:
             )
         return "\n".join(lines)
 
+    def _touch_evidence(self, node_id: str) -> None:
+        self._evidence_clock += 1
+        self.evidence_hits[node_id] = self.evidence_hits.get(node_id, 0) + 1
+        self.evidence_recency[node_id] = self._evidence_clock
+
+    def _finish_evidence_text(self) -> str:
+        ranked = sorted(
+            self.evidence,
+            key=lambda node_id: (
+                -self.evidence_hits.get(node_id, 0),
+                -self.evidence_recency.get(node_id, 0),
+            ),
+        )
+        parts = []
+        remaining = self.config.agent_finish_evidence_chars
+        for node_id in ranked:
+            evidence = self.evidence[node_id]
+            header = (
+                "node_id=%s | PDF 页 %s-%s\n[PDF 页 %s-%s]\n"
+                % (
+                    node_id,
+                    evidence.get("page_start"),
+                    evidence.get("page_end"),
+                    evidence.get("page_start"),
+                    evidence.get("page_end"),
+                )
+            )
+            text = str(evidence.get("text") or "")
+            piece = header + text
+            if len(piece) > remaining:
+                piece = piece[:remaining]
+            if piece:
+                parts.append(piece)
+                remaining -= len(piece)
+            if remaining <= 0:
+                break
+        return "\n\n".join(parts)
+
     def _messages(self, question: str, book_id: Optional[str]) -> List[Dict[str, str]]:
         system = (
             "你是书籍检索 Agent。先看目录，再选择章节、检索和阅读，最后给出可核对答案。"
@@ -454,6 +521,88 @@ class RetrievalAgent:
         ]
         messages.extend(self.transcript)
         return messages
+
+    def _input_tokens(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        protocol: str,
+    ) -> int:
+        tokens = estimate_tokens(
+            json.dumps(messages, ensure_ascii=False)
+        )
+        if protocol in {"auto", "tools"}:
+            tokens += _TOOL_SCHEMA_TOKENS
+        else:
+            tokens += 400
+        return tokens
+
+    def _forced_finish_messages(
+        self,
+        question: str,
+    ) -> List[Dict[str, str]]:
+        return [
+            {
+                "role": "system",
+                "content": (
+                    "推理预算已耗尽。现在只允许调用 finish；"
+                    "只能依据已读证据作答，没有足够证据时 answerable=false。"
+                    "引用 quote 必须逐字来自证据文本。完整证据：\n%s"
+                    % self._finish_evidence_text()
+                ),
+            },
+            {"role": "user", "content": "问题：%s" % question},
+        ]
+
+    def _compress_transcript(self) -> bool:
+        groups = []
+        index = 0
+        while index < len(self.transcript):
+            message = self.transcript[index]
+            if message.get("role") == "tool":
+                start = index - 1
+                if (
+                    start >= 0
+                    and self.transcript[start].get("role") == "assistant"
+                    and self.transcript[start].get("tool_calls")
+                ):
+                    groups.append((start, index + 1))
+                else:
+                    groups.append((index, index + 1))
+                index += 1
+                continue
+            if (
+                message.get("role") == "user"
+                and str(message.get("content") or "").startswith("动作：")
+            ):
+                groups.append((index, index + 1))
+            index += 1
+        if len(groups) <= 2:
+            return False
+        dropped = {
+            value
+            for start, end in groups[:-2]
+            for value in range(start, end)
+        }
+        compressed = []
+        inserted = False
+        for index, message in enumerate(self.transcript):
+            if index not in dropped:
+                compressed.append(message)
+                continue
+            if not inserted:
+                compressed.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "较早的工具观察已压缩为已读证据表中的摘要；"
+                            "最近两次观察保留原文。"
+                        ),
+                    }
+                )
+                inserted = True
+        self.transcript = compressed
+        self.compressions += 1
+        return True
 
     def _next_action(
         self,
@@ -672,6 +821,7 @@ class RetrievalAgent:
             node_id = str(location.get("node_id") or "")
             if not node_id:
                 continue
+            self._touch_evidence(node_id)
             current = self.evidence.get(node_id)
             text = str(chunk.get("text") or "")
             if current is None:
@@ -751,6 +901,7 @@ class RetrievalAgent:
         text = "\n\n".join(parts)
         evidence_text = "\n\n".join(evidence_parts)
         self.seen_reads.add(key)
+        self._touch_evidence(node_id)
         existing_text = str(
             self.evidence.get(node_id, {}).get("text") or ""
         )
@@ -813,18 +964,7 @@ class RetrievalAgent:
         *,
         protocol: str,
     ) -> Dict[str, Any]:
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "推理预算已耗尽。现在只允许调用 finish；"
-                    "只能依据已读证据表作答，没有足够证据时 answerable=false。"
-                    "引用 quote 必须逐字来自证据文本。证据表：\n%s"
-                    % self._evidence_table()
-                ),
-            },
-            {"role": "user", "content": "问题：%s" % question},
-        ]
+        messages = self._forced_finish_messages(question)
         args: Optional[Dict[str, Any]] = None
         self.llm_calls += 1
         if protocol in {"auto", "tools"}:

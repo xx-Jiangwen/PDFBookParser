@@ -99,6 +99,10 @@ _ENV_MAP = {
     "PDFBP_ROUTER_MIN_CONFIDENCE": ("router_min_confidence", _as_float),
     "PDFBP_ROUTER_CACHE_DIR": ("router_cache_dir", str),
     "PDFBP_AGENT_OBSERVATION_CHARS": ("agent_observation_chars", _as_int),
+    "PDFBP_AGENT_FINISH_EVIDENCE_CHARS": (
+        "agent_finish_evidence_chars",
+        _as_int,
+    ),
     "PDFBP_AGENT_MAX_STEPS": ("agent_max_steps", _as_int),
     "PDFBP_AGENT_MAX_TOKENS": ("agent_max_tokens", _as_int),
     "PDFBP_AGENT_PROTOCOL": ("agent_protocol", str),
@@ -166,6 +170,7 @@ class Config:
         router_min_confidence: 路由器可接受的最低置信度。
         router_cache_dir: 路由模型回复缓存目录。
         agent_observation_chars: Agent 单条观察最大字符数。
+        agent_finish_evidence_chars: 强制结束时送给模型的证据字符上限。
         agent_max_steps: Agent 最大 ReAct 步数。
         agent_max_tokens: Agent 累计输入 token 预算。
         agent_protocol: Agent 协议 ``auto`` / ``tools`` / ``json``。
@@ -242,6 +247,7 @@ class Config:
     router_min_confidence: float = 0.35
     router_cache_dir: str = "output/cache/retrieval"
     agent_observation_chars: int = 2500
+    agent_finish_evidence_chars: int = 6000
     agent_max_steps: int = 6
     agent_max_tokens: int = 24000
     agent_protocol: str = "auto"
@@ -361,6 +367,10 @@ class Config:
         self.agent_observation_chars = max(
             200,
             int(self.agent_observation_chars),
+        )
+        self.agent_finish_evidence_chars = max(
+            1000,
+            int(self.agent_finish_evidence_chars),
         )
         self.agent_max_steps = max(1, int(self.agent_max_steps))
         self.agent_max_tokens = max(1000, int(self.agent_max_tokens))

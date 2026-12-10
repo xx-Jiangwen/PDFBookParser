@@ -19,7 +19,13 @@ _FIXTURE = Path(__file__).parent / "fixtures" / "retrieval" / "synthetic.json"
 
 
 class FakeAgentGateway:
-    def __init__(self, config, native_actions=None, json_actions=None):
+    def __init__(
+        self,
+        config,
+        native_actions=None,
+        json_actions=None,
+        usage_tokens=50,
+    ):
         self.config = config
         self.native_actions = list(native_actions or [])
         self.json_actions = list(json_actions or [])
@@ -28,6 +34,7 @@ class FakeAgentGateway:
         self.call_records = []
         self.tool_requests = []
         self.json_requests = []
+        self.usage_tokens = usage_tokens
 
     def embed(self, texts):
         self.calls["embedding"] += 1
@@ -63,7 +70,7 @@ class FakeAgentGateway:
             },
             "content": "",
             "tool_calls": [tool_call],
-            "usage": {"prompt_tokens": 50},
+            "usage": {"prompt_tokens": self.usage_tokens},
         }
 
     def _chat_json(self, messages, model, purpose, **kwargs):
@@ -311,6 +318,64 @@ class AgentProtocolTest(AgentTestBase):
             gateway.json_requests[-1][1],
             "检索 Agent（强制 finish）",
         )
+
+    def test_forced_finish_receives_full_labeled_evidence(self):
+        config = Config(
+            llm_model="fake",
+            agent_max_steps=1,
+            agent_finish_evidence_chars=6000,
+        )
+        gateway = FakeAgentGateway(
+            config,
+            native_actions=[
+                ("read_section", {"node_id": self.node["node_id"]}),
+                self.finish_action(quote=self.chunks[1]["text"][:30]),
+            ],
+        )
+        result = RetrievalAgent(
+            db=self.db,
+            backend=self.backend,
+            gateway=gateway,
+            config=config,
+            protocol="tools",
+            trace_dir=str(Path(self.temporary.name) / "traces"),
+        ).ask("牛顿第二定律", book_id="synthetic")
+        evidence_prompt = gateway.tool_requests[-1][0][0]["content"]
+        self.assertIn("node_id=%s" % self.node["node_id"], evidence_prompt)
+        self.assertIn("[PDF 页", evidence_prompt)
+        self.assertIn(self.chunks[1]["text"][:30], evidence_prompt)
+        self.assertTrue(result["answerable"])
+
+    def test_budget_projection_compresses_and_stays_within_cap(self):
+        config = Config(
+            llm_model="fake",
+            agent_max_steps=4,
+            agent_max_tokens=3500,
+            agent_observation_chars=2500,
+            agent_finish_evidence_chars=1000,
+            router_cache_dir=str(Path(self.temporary.name) / "router"),
+        )
+        gateway = FakeAgentGateway(
+            config,
+            native_actions=[
+                ("search", {"query": "牛顿第二定律", "top_k": 3}),
+                ("read_section", {"node_id": self.node["node_id"]}),
+                ("search", {"query": "加速度 方向", "top_k": 3}),
+                ("read_section", {"node_id": self.node["node_id"]}),
+                self.finish_action(),
+            ],
+            usage_tokens=100,
+        )
+        result = RetrievalAgent(
+            db=self.db,
+            backend=self.backend,
+            gateway=gateway,
+            config=config,
+            protocol="tools",
+            trace_dir=str(Path(self.temporary.name) / "traces"),
+        ).ask("牛顿第二定律", book_id="synthetic")
+        self.assertLessEqual(result["tokens"], config.agent_max_tokens)
+        self.assertGreaterEqual(result["compressions"], 1)
 
     def test_duplicate_read_and_observation_truncation(self):
         config = Config(
