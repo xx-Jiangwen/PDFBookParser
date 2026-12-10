@@ -26,9 +26,15 @@ from .models import (
     TocNode,
 )
 from .similarity import normalize_title
-from .toc import numbering_level
+from .toc import is_front_back_matter, numbering_level
 
 _MAX_EXPANDED_TITLE_CHARS = 40
+# Back matter whose internal headings are listing categories, not catalog
+# structure: unmatched headings after it are kept as its content.
+_TERMINAL_MATTER_TITLES = {
+    normalize_title(title)
+    for title in ("参考文献", "索引", "references", "bibliography", "index")
+}
 _VOLUME_ONLY_RE = re.compile(
     r"^卷\s*[一二三四五六七八九十百千零〇两\d]+$"
 )
@@ -336,6 +342,90 @@ def _insertion_level(
     return min(6, max(inferred_level, previous_catalog.level + 1))
 
 
+def _estimated_anchor_positions(
+    items: Sequence[TocItem],
+    matches: Sequence[HeadingMatch],
+    sections: Sequence[ContentSection],
+    candidates: Sequence[int],
+) -> Dict[int, float]:
+    """Place unmatched page-numbered catalog items by their printed page.
+
+    The printed-to-physical page offset is taken from matched items. An
+    unmatched item is positioned just before the first unmatched candidate
+    section, between its matched catalog neighbours, whose page reaches the
+    estimated physical page. Returns ``toc_index -> fractional content index``.
+    """
+    match_by_toc = {
+        match.toc_index: match.content_index
+        for match in matches
+        if match.content_index >= 0 and match.content_index < len(sections)
+    }
+    offsets = [
+        sections[content_index].title_page_idx - items[toc_index].page_no
+        for toc_index, content_index in match_by_toc.items()
+        if toc_index < len(items) and items[toc_index].page_no is not None
+    ]
+    if len(offsets) < 3:
+        return {}
+    offsets.sort()
+    median = offsets[len(offsets) // 2]
+    stable = sum(1 for offset in offsets if abs(offset - median) <= 2)
+    if stable < 0.8 * len(offsets):
+        return {}
+
+    candidate_set = set(candidates)
+    positions: Dict[int, float] = {}
+    last_position = -1.0
+    for toc_index, item in enumerate(items):
+        if toc_index in match_by_toc:
+            last_position = float(match_by_toc[toc_index])
+            continue
+        if item.page_no is None:
+            continue
+        upper = len(sections)
+        for later in range(toc_index + 1, len(items)):
+            if later in match_by_toc:
+                upper = match_by_toc[later]
+                break
+        estimated_page = item.page_no + median
+        for content_index in range(int(last_position) + 1, upper):
+            if content_index not in candidate_set:
+                continue
+            if sections[content_index].title_page_idx >= estimated_page:
+                position = max(content_index - 0.5, last_position + 0.001)
+                positions[toc_index] = position
+                last_position = position
+                break
+    return positions
+
+
+def _cover_titles(
+    root: TocNode,
+    sections: Sequence[ContentSection],
+    first_content: int,
+    front_boundary: int,
+) -> Set[str]:
+    titles = {normalize_title(root.title)} if root.title else set()
+    for section in sections[:first_content]:
+        if section.title_page_idx <= front_boundary:
+            titles.add(normalize_title(section.title))
+    titles.discard("")
+    return titles
+
+
+def _is_terminal_matter(node: Optional[TocNode]) -> bool:
+    return node is not None and normalize_title(node.title) in _TERMINAL_MATTER_TITLES
+
+
+def _is_structural_heading(title: str) -> bool:
+    inferred = infer_heading(title)
+    return bool(
+        numbering_level(title) is not None
+        or (inferred is not None and inferred[1] in {"chapter", "appendix", "numbered"})
+        or is_front_back_matter(title)
+    )
+
+
 def tree_invariant_violations(root: TocNode) -> List[Dict[str, Any]]:
     violations: List[Dict[str, Any]] = []
     rows: List[Tuple[int, TocNode]] = []
@@ -461,7 +551,6 @@ def fill_catalog_gaps(
         )
 
     first_content = anchors[0]["content_index"]
-    last_content = anchors[-1]["content_index"]
     front_boundary = max(toc_page_indices) if toc_page_indices else -1
     candidates: List[int] = []
     skipped_front_matter = 0
@@ -472,6 +561,16 @@ def fill_catalog_gaps(
             skipped_front_matter += 1
             continue
         candidates.append(index)
+
+    estimated_positions = _estimated_anchor_positions(items, matches, sections, candidates)
+    for toc_index, position in estimated_positions.items():
+        node = nodes[toc_index]
+        node.metadata["page_estimated"] = True
+        node.metadata["estimated_anchor_position"] = position
+        anchors.append({"toc_index": toc_index, "content_index": position, "node": node})
+    anchors.sort(key=lambda item: item["content_index"])
+    last_content = anchors[-1]["content_index"]
+    cover_titles = _cover_titles(root, sections, first_content, front_boundary)
 
     def direct_child_containing(parent: TocNode, node: TocNode) -> Optional[TocNode]:
         current: Optional[TocNode] = node
@@ -493,6 +592,8 @@ def fill_catalog_gaps(
     inserted: List[Dict[str, Any]] = []
     merged_recurring: List[Dict[str, Any]] = []
     merged_prefix: List[Dict[str, Any]] = []
+    merged_terminal: List[Dict[str, Any]] = []
+    back_cover: List[Dict[str, Any]] = []
     last_inferred: Optional[TocNode] = None
     last_gap: Optional[Tuple[Any, Any]] = None
     previous_node: Optional[TocNode] = None
@@ -560,8 +661,14 @@ def fill_catalog_gaps(
             )
             continue
 
+        # 末个目录锚点之后重复出现封面书名：封底/宣传页，不并入上一节点。
+        is_back_cover = bool(
+            next_anchor is None
+            and content_index > last_content
+            and normalize_title(section.title) in cover_titles
+        )
         recurring_key = normalize_title(section.title)
-        if recurring_key in recurring_counts:
+        if recurring_key in recurring_counts and not is_back_cover:
             if previous_node is not None:
                 _merge_section_into_node(
                     previous_node,
@@ -604,7 +711,45 @@ def fill_catalog_gaps(
         )
         next_node: Optional[TocNode] = next_anchor["node"] if next_anchor else None
         previous_catalog = prev_anchor["node"] if prev_anchor else None
-        level = _insertion_level(section, previous_catalog)
+        if (
+            not is_back_cover
+            and last_inferred is None
+            and _is_terminal_matter(previous)
+            and not _is_structural_heading(section.title)
+        ):
+            # 参考文献/索引内部的分类小标题不是目录结构，保留为其正文内容。
+            _merge_section_into_node(
+                previous,  # type: ignore[arg-type]
+                section,
+                "参考文献/索引内部标题并入该节点",
+                content_index,
+            )
+            _mark_section(
+                attach_meta,
+                content_index,
+                "merged_into_terminal",
+                previous,
+                "参考文献/索引内部标题并入该节点",
+            )
+            merged_terminal.append(
+                {
+                    "title": section.title,
+                    "merged_into": previous.title,  # type: ignore[union-attr]
+                    "page_start": section.page_start,
+                    "page_end": section.page_end,
+                    "content_index": content_index,
+                    "content_count": len(section.blocks) + 1,
+                }
+            )
+            previous_node = previous
+            continue
+        if is_back_cover:
+            # 尾部重复书名（封底/宣传页）另起顶层，不挂到最后一个目录节点下。
+            level = 1
+            previous = None
+            next_node = None
+        else:
+            level = _insertion_level(section, previous_catalog)
 
         node = TocNode(
             title=section.title,
@@ -628,7 +773,10 @@ def fill_catalog_gaps(
             },
         )
 
-        if previous is None and next_node is not None:
+        if is_back_cover:
+            parent = root
+            insert_at = len(parent.children)
+        elif previous is None and next_node is not None:
             parent = parent_for_level(next_node, level)
             child = direct_child_containing(parent, next_node)
             insert_at = parent.children.index(child) if child is not None else 0
@@ -667,6 +815,12 @@ def fill_catalog_gaps(
             parent = root
             insert_at = len(parent.children)
 
+        # 父节点之下只能深一层，保证 level 与树深度一致。
+        level = min(level, parent.level + 1 if parent is not root else 1)
+        node.level = level
+        if is_back_cover:
+            node.metadata["role"] = "back_cover"
+            back_cover.append({"title": section.title, "content_index": content_index})
         parent.children.insert(insert_at, node)
         parent_map[id(node)] = parent
         node.metadata["catalog_parent"] = parent.title if parent is not root else None
@@ -708,6 +862,12 @@ def fill_catalog_gaps(
             "inserted": inserted,
             "merged_recurring": merged_recurring,
             "merged_prefix": merged_prefix,
+            "merged_terminal": merged_terminal,
+            "back_cover": back_cover,
+            "estimated_anchors": [
+                {"title": items[toc_index].title, "position": position}
+                for toc_index, position in sorted(estimated_positions.items())
+            ],
             "recurring_titles": {
                 recurring_displays[key]: count
                 for key, count in sorted(

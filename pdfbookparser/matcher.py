@@ -132,6 +132,8 @@ class TitleMatcher:
                     break
 
         # D30 / D31：未匹配项在前后已匹配区间内弱匹配
+        # 弱匹配不落到目录页之前：那里是封面、版权页等，只有强匹配才可信。
+        first_toc_page = min(toc_page_indices) if toc_page_indices else None
         weak_count = 0
         for i in range(len(catalog_titles)):
             if matches[i].content_index >= 0 or not catalog_titles[i].strip():
@@ -157,6 +159,8 @@ class TitleMatcher:
             best: Optional[Tuple[float, float, float]] = None
             for j in range(low, high):
                 if content_matched[j]:
+                    continue
+                if first_toc_page is not None and content_blocks[j].page_idx < first_toc_page:
                     continue
                 semantic, text, fused = self._pair_score(i, j, catalog_titles, content_titles)
                 if best is None or fused > best[2]:

@@ -21,7 +21,29 @@ _LOG = logging.getLogger("pdfbookparser.toc")
 
 _LEADER_RE = re.compile(r"(?:\s*[.．·…]\s*){2,}")
 _TRAILING_PAGE_RE = re.compile(r"^(.*?)(?:\s+|[.．·…]+)\s*(\d{1,4})\s*$")
-_CHAPTER_RE = re.compile(r"^第\s*[一二三四五六七八九十百千零〇两\d]+\s*[章篇部卷编]")
+_CHAPTER_RE = re.compile(
+    r"^(?:第\s*[一二三四五六七八九十百千零〇两\d]+\s*[章篇部卷编]|\d{1,3}\s*[章篇](?!节))"
+)
+_APPENDIX_RE = re.compile(r"^附\s*录(?:$|[\sA-Za-z\d一二三四五六七八九十:：])")
+_LETTER_NUMBER_RE = re.compile(r"^([A-Z](?:[.．]\d+)+)(?=\s|[^\w.．]|[\u4e00-\u9fff]|$)")
+_TRAILING_ROMAN_RE = re.compile(r"^(.*?\S)\s+([ivxlcdm]{1,7})$")
+# A short label at the start of a title: optional prefix word (``第``, ``附录``,
+# ``Chapter`` or a 1-3 character OCR variant of them) followed by a chapter
+# number or an appendix letter. Used to recognise a parent from its children.
+_LEADING_LABEL_RE = re.compile(
+    r"^(?:[^\sA-Za-z\d.．]{1,3}\s*|[A-Za-z]+\s+)?([A-Z]|\d{1,3})"
+    r"(?=$|\s|[\u4e00-\u9fff:：、])"
+)
+_CHILD_LABEL_RE = re.compile(r"^([A-Z]|\d{1,3})[.．]\d")
+_MATTER_TITLES = {
+    normalize_title(title)
+    for title in (
+        "序", "序言", "前言", "译者序", "推荐序", "自序",
+        "后记", "跋", "致谢", "参考文献", "索引", "术语表",
+        "preface", "foreword", "acknowledgments", "acknowledgements",
+        "references", "bibliography", "index", "afterword", "glossary",
+    )
+}
 _SECTION_RE = re.compile(r"^第\s*[一二三四五六七八九十百千零〇两\d]+\s*节")
 _VOLUME_RE = re.compile(r"^卷\s*[一二三四五六七八九十百千零〇两\d]+(?:$|\s)")
 _MULTI_NUMBER_RE = re.compile(r"^(\d+(?:[.．]\d+){1,})")
@@ -48,8 +70,13 @@ def numbering_level(
     title = title.strip()
     if _SECTION_RE.match(title):
         return 2
-    if _CHAPTER_RE.match(title) or _VOLUME_RE.match(title):
+    if _CHAPTER_RE.match(title) or _VOLUME_RE.match(title) or _APPENDIX_RE.match(title):
         return 1
+
+    numbered = _LETTER_NUMBER_RE.match(title)
+    if numbered:
+        separators = re.findall(r"[.．]", numbered.group(1))
+        return min(6, len(separators) + 1)
 
     numbered = _MULTI_NUMBER_RE.match(title)
     if numbered:
@@ -65,6 +92,39 @@ def numbering_level(
     return None
 
 
+def is_front_back_matter(title: str) -> bool:
+    """Whether a title names book-level front or back matter (前言, 参考文献...)."""
+    return normalize_title(title) in _MATTER_TITLES
+
+
+def _leading_label(title: str) -> Optional[str]:
+    match = _LEADING_LABEL_RE.match(title.strip())
+    return match.group(1) if match else None
+
+
+def _promote_labelled_parents(items: List[TocItem]) -> None:
+    """Lift an unrecognised entry whose label owns the following numbered entry.
+
+    ``3章 神经网络`` followed by ``3.1 ...`` or an OCR-damaged ``对录A ...``
+    followed by ``A.1 ...`` is the parent of that numbered entry, so its level
+    is one above the child's level regardless of its damaged prefix.
+    """
+    for index, item in enumerate(items[:-1]):
+        if numbering_level(item.title) is not None:
+            continue
+        label = _leading_label(item.title)
+        if label is None:
+            continue
+        following = items[index + 1].title.strip()
+        child = _CHILD_LABEL_RE.match(following)
+        if child is None or child.group(1) != label:
+            continue
+        child_level = numbering_level(following, True)
+        if child_level is None or child_level < 2:
+            continue
+        item.level = child_level - 1
+
+
 def _infer_level(
     title: str,
     previous_level: Optional[int],
@@ -77,6 +137,8 @@ def _infer_level(
     level = numbering_level(title, has_previous_level_one)
     if level is not None:
         return level
+    if is_front_back_matter(title):
+        return 1
 
     if not has_numbering:
         return 1
@@ -106,6 +168,12 @@ def _clean_toc_lines(text: str) -> List[Tuple[str, Optional[int]]]:
             if title_part and re.search(r"[^\d]", title_part):
                 line = title_part
                 page_no = number
+        else:
+            # Front matter is usually printed with lower-case roman page numbers
+            # (``前言 xiii``); they are not physical-page evidence, only noise.
+            roman = _TRAILING_ROMAN_RE.match(line)
+            if roman and re.search(r"[^\x00-\x7f]", roman.group(1)):
+                line = roman.group(1)
         line = _clean_title(line)
         if not line or re.fullmatch(r"\d+", line):
             continue
@@ -153,6 +221,7 @@ def parse_toc_text(text: str) -> List[TocItem]:
                 page_source="text" if page_no is not None else None,
             )
         )
+    _promote_labelled_parents(items)
     return items
 
 
