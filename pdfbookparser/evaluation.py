@@ -938,6 +938,18 @@ def build_eval_parser() -> argparse.ArgumentParser:
         help="把标为 outline_only 的封面、版权页等前置内容纳入条目评分",
     )
     run.add_argument("--out", required=True, help="报告输出目录")
+
+    replay = subparsers.add_parser(
+        "replay",
+        help="从 artifacts 重放标题匹配与内容回填",
+    )
+    replay.add_argument("--artifacts", required=True, help="原始 .artifacts 目录")
+    replay.add_argument("--output", required=True, help="重放输出目录")
+    replay.add_argument("--content-list", help="覆盖 00_run.json 中的 content_list")
+    replay.add_argument("--config", help="本地模型连接配置，仅用于在线标题向量")
+    replay.add_argument("--matcher", choices=["greedy", "dp"])
+    replay.add_argument("--dp-window", type=int)
+    replay.add_argument("--max-lookahead", type=int)
     return parser
 
 
@@ -945,6 +957,21 @@ def eval_main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_eval_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        if args.command == "replay":
+            from .replay import replay_artifacts
+
+            result = replay_artifacts(
+                args.artifacts,
+                args.output,
+                content_list=args.content_list,
+                config_path=args.config,
+                matcher_mode=args.matcher,
+                dp_window=args.dp_window,
+                max_lookahead=args.max_lookahead,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+
         if args.command == "draft":
             output_path = args.out or os.path.join(
                 args.gold_dir,
