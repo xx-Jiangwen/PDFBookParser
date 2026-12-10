@@ -1,6 +1,7 @@
 """Offline tests for the bounded retrieval agent and citation checker."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,32 +23,48 @@ class FakeAgentGateway:
         self.embedding_available = True
         self.calls = {"llm": 0, "vlm": 0, "embedding": 0}
         self.call_records = []
+        self.tool_requests = []
+        self.json_requests = []
 
     def embed(self, texts):
         self.calls["embedding"] += 1
         return [[1.0, 0.0, 0.0] for _ in texts]
 
-    def chat_with_tools(self, messages, tools, model=None):
+    def chat_with_tools(
+        self,
+        messages,
+        tools,
+        model=None,
+        tool_choice="auto",
+    ):
+        self.tool_requests.append(
+            (messages, tools, tool_choice)
+        )
         if not self.native_actions:
             return None
         self.calls["llm"] += 1
         action, args = self.native_actions.pop(0)
+        tool_call = {
+            "id": "call-%d" % self.calls["llm"],
+            "type": "function",
+            "function": {
+                "name": action,
+                "arguments": json.dumps(args, ensure_ascii=False),
+            },
+        }
         return {
-            "message": {},
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [tool_call],
+            },
             "content": "",
-            "tool_calls": [
-                {
-                    "id": "call-%d" % self.calls["llm"],
-                    "function": {
-                        "name": action,
-                        "arguments": json.dumps(args, ensure_ascii=False),
-                    },
-                }
-            ],
+            "tool_calls": [tool_call],
             "usage": {"prompt_tokens": 50},
         }
 
     def _chat_json(self, messages, model, purpose, **kwargs):
+        self.json_requests.append((messages, purpose))
         self.calls["llm"] += 1
         action, args = self.json_actions.pop(0)
         return {"thought": "test", "action": action, "args": args}
@@ -97,6 +114,27 @@ class AgentTestBase(unittest.TestCase):
 
 
 class AgentProtocolTest(AgentTestBase):
+    def test_default_trace_directory_is_non_eval_location(self):
+        config = Config(llm_model="fake")
+        gateway = FakeAgentGateway(config)
+        previous = os.getcwd()
+        try:
+            os.chdir(self.temporary.name)
+            agent = RetrievalAgent(
+                db=self.db,
+                backend=self.backend,
+                gateway=gateway,
+                config=config,
+            )
+            agent._open_trace()
+            agent._close_trace()
+            self.assertIn(
+                os.path.join("output", "traces", "agent"),
+                agent.trace_path,
+            )
+        finally:
+            os.chdir(previous)
+
     def test_native_tools_complete_trajectory(self):
         config = Config(
             llm_model="fake",
@@ -122,8 +160,16 @@ class AgentProtocolTest(AgentTestBase):
         self.assertTrue(result["answerable"])
         self.assertEqual(result["steps"], 2)
         self.assertEqual(result["citations"][0]["status"], "verified")
+        self.assertEqual(result["protocol"], "tools")
         self.assertTrue(Path(result["trace_path"]).exists())
         self.assertGreaterEqual(gateway.calls["llm"], 2)
+        roles = {
+            message.get("role")
+            for messages, _tools, _choice in gateway.tool_requests
+            for message in messages
+        }
+        self.assertIn("assistant", roles)
+        self.assertIn("tool", roles)
 
     def test_json_action_trajectory(self):
         config = Config(
@@ -147,6 +193,14 @@ class AgentProtocolTest(AgentTestBase):
         ).ask("牛顿第二定律", book_id="synthetic")
         self.assertTrue(result["answerable"])
         self.assertEqual(result["llm_calls"], 2)
+        self.assertEqual(result["protocol"], "json")
+        self.assertFalse(
+            any(
+                message.get("role") == "tool"
+                for messages, _purpose in gateway.json_requests
+                for message in messages
+            )
+        )
 
     def test_auto_falls_back_from_native_tools_to_json(self):
         config = Config(llm_model="fake", agent_max_steps=3)
@@ -167,12 +221,51 @@ class AgentProtocolTest(AgentTestBase):
         ).ask("牛顿第二定律", book_id="synthetic")
         self.assertTrue(result["answerable"])
         self.assertEqual(gateway.calls["llm"], 2)
+        self.assertTrue(result["protocol_fallback"])
+        self.assertTrue(result["warnings"])
 
     def test_budget_forces_finish(self):
         config = Config(
             llm_model="fake",
             agent_max_steps=1,
         )
+        gateway = FakeAgentGateway(
+            config,
+            native_actions=[
+                ("search", {"query": "牛顿第二定律", "top_k": 2}),
+                self.finish_action(),
+            ],
+        )
+        result = RetrievalAgent(
+            db=self.db,
+            backend=self.backend,
+            gateway=gateway,
+            config=config,
+            protocol="tools",
+            trace_dir=str(Path(self.temporary.name) / "traces"),
+        ).ask("牛顿第二定律", book_id="synthetic")
+        self.assertTrue(result["forced_finish"])
+        self.assertEqual(result["finish_reason"], "达到最大步数")
+        self.assertTrue(result["answerable"])
+        self.assertEqual(result["llm_calls"], 2)
+        forced_tools = gateway.tool_requests[-1][1]
+        self.assertEqual(len(forced_tools), 1)
+        self.assertEqual(
+            forced_tools[0]["function"]["name"],
+            "finish",
+        )
+        self.assertEqual(
+            gateway.tool_requests[-1][2]["function"]["name"],
+            "finish",
+        )
+        self.assertEqual(len(gateway.tool_requests[-1][0]), 2)
+        self.assertNotIn(
+            "动作：",
+            gateway.tool_requests[-1][0][1]["content"],
+        )
+
+    def test_failed_forced_finish_returns_refusal(self):
+        config = Config(llm_model="fake", agent_max_steps=1)
         gateway = FakeAgentGateway(
             config,
             native_actions=[
@@ -188,7 +281,33 @@ class AgentProtocolTest(AgentTestBase):
             trace_dir=str(Path(self.temporary.name) / "traces"),
         ).ask("牛顿第二定律", book_id="synthetic")
         self.assertTrue(result["forced_finish"])
-        self.assertEqual(result["finish_reason"], "达到最大步数")
+        self.assertFalse(result["answerable"])
+        self.assertEqual(result["llm_calls"], 2)
+
+    def test_json_budget_calls_finish_action_once(self):
+        config = Config(llm_model="fake", agent_max_steps=1)
+        gateway = FakeAgentGateway(
+            config,
+            json_actions=[
+                ("search", {"query": "牛顿第二定律", "top_k": 2}),
+                self.finish_action(),
+            ],
+        )
+        result = RetrievalAgent(
+            db=self.db,
+            backend=self.backend,
+            gateway=gateway,
+            config=config,
+            protocol="json",
+            trace_dir=str(Path(self.temporary.name) / "traces"),
+        ).ask("牛顿第二定律", book_id="synthetic")
+        self.assertTrue(result["forced_finish"])
+        self.assertTrue(result["answerable"])
+        self.assertEqual(result["llm_calls"], 2)
+        self.assertEqual(
+            gateway.json_requests[-1][1],
+            "检索 Agent（强制 finish）",
+        )
 
     def test_duplicate_read_and_observation_truncation(self):
         config = Config(
@@ -275,6 +394,19 @@ class CitationVerificationTest(AgentTestBase):
         )
         self.assertFalse(outside["page_in_node"])
         self.assertEqual(outside["status"], "unverified")
+
+    def test_page_marker_quote_is_ignored_during_verification(self):
+        checked = verify_citation(
+            {
+                "node_id": self.node["node_id"],
+                "page_start": self.node["page_start"],
+                "page_end": self.node["page_end"],
+                "quote": "[PDF 页 %s]\n%s"
+                % (self.node["page_start"], self.quote),
+            },
+            backend=self.backend,
+        )
+        self.assertEqual(checked["status"], "verified")
 
 
 class ChatWithToolsTest(unittest.TestCase):

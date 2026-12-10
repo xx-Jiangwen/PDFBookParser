@@ -486,6 +486,7 @@ class ModelGateway:
         tools: List[Dict[str, Any]],
         *,
         model: Optional[str] = None,
+        tool_choice: Any = "auto",
     ) -> Optional[Dict[str, Any]]:
         """Call an OpenAI-compatible model with native tool definitions."""
         selected_model = model or self.config.llm_model
@@ -496,7 +497,7 @@ class ModelGateway:
             "model": selected_model,
             "messages": messages,
             "tools": tools,
-            "tool_choice": "auto",
+            "tool_choice": tool_choice,
             "temperature": self.config.llm_temperature,
         }
         try:

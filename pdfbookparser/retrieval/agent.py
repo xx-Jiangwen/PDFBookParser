@@ -17,6 +17,10 @@ from .router import compact_toc, estimate_tokens, route
 from .search import search
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_PAGE_MARKER_RE = re.compile(
+    r"\[PDF\s*页\s*\d+(?:\s*[-–]\s*\d+)?\]",
+    re.IGNORECASE,
+)
 
 
 TOOLS: List[Dict[str, Any]] = [
@@ -131,10 +135,18 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
 ]
+FINISH_TOOL = next(
+    tool
+    for tool in TOOLS
+    if tool["function"]["name"] == "finish"
+)
 
 
 def _normalize_text(value: str) -> str:
-    normalized = unicodedata.normalize("NFKC", value or "")
+    normalized = unicodedata.normalize(
+        "NFKC",
+        _PAGE_MARKER_RE.sub("", value or ""),
+    )
     return _WHITESPACE_RE.sub("", normalized).lower()
 
 
@@ -251,8 +263,9 @@ class RetrievalAgent:
         self.trace_dir = trace_dir
         self.evidence: Dict[str, Dict[str, Any]] = {}
         self.seen_reads = set()
-        self.transcript: List[Dict[str, str]] = []
+        self.transcript: List[Dict[str, Any]] = []
         self.steps_detail: List[Dict[str, Any]] = []
+        self.action_count = 0
         self.tokens = 0
         self.llm_calls = 0
         self.trace_path: Optional[str] = None
@@ -275,7 +288,12 @@ class RetrievalAgent:
                 > self.config.agent_max_tokens
             ):
                 force_reason = "累计输入 token 预算用尽"
-                final = self._forced_finish(step_number, force_reason)
+                final = self._forced_finish(
+                    question,
+                    step_number,
+                    force_reason,
+                    protocol=protocol,
+                )
                 break
             action, args, call_record = self._next_action(
                 question,
@@ -293,17 +311,30 @@ class RetrievalAgent:
                 json.dumps(observation, ensure_ascii=False),
                 self.config.agent_observation_chars,
             )
-            self.transcript.append(
-                {
-                    "role": "user",
-                    "content": "动作：%s\n参数：%s\n观察：%s"
-                    % (
-                        action,
-                        json.dumps(args, ensure_ascii=False),
-                        clipped,
-                    ),
-                }
-            )
+            assistant_message = call_record.get("assistant_message")
+            tool_call_id = call_record.get("tool_call_id")
+            if assistant_message and tool_call_id:
+                self.transcript.append(dict(assistant_message))
+                self.transcript.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "content": clipped,
+                    }
+                )
+            else:
+                self.transcript.append(
+                    {
+                        "role": "user",
+                        "content": "动作：%s\n参数：%s\n观察：%s"
+                        % (
+                            action,
+                            json.dumps(args, ensure_ascii=False),
+                            clipped,
+                        ),
+                    }
+                )
+            self.action_count += 1
             self._trace(
                 {
                     "type": "step",
@@ -329,32 +360,37 @@ class RetrievalAgent:
             )
         if final is None:
             final = self._forced_finish(
+                question,
                 self.config.agent_max_steps + 1,
                 "达到最大步数",
+                protocol=protocol,
             )
         final.update(
             {
                 "question": question,
                 "book_id": book_id,
-                "steps": len(
-                    [
-                        item for item in self.transcript
-                        if item.get("role") == "user"
-                    ]
-                ),
+                "steps": self.action_count,
                 "tokens": self.tokens,
                 "llm_calls": self.llm_calls,
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
                 "trace_path": self.trace_path,
                 "steps_detail": self.steps_detail,
+                "protocol": protocol,
+                "protocol_fallback": bool(
+                    self.protocol == "auto" and protocol == "json"
+                ),
             }
         )
+        if final["protocol_fallback"]:
+            final.setdefault("warnings", []).append(
+                "原生 tools transcript 不可用，已回退 JSON 动作协议"
+            )
         self._trace({"type": "summary", **final})
         self._close_trace()
         return final
 
     def _open_trace(self) -> None:
-        trace_dir = self.trace_dir or "output/eval/agent/traces"
+        trace_dir = self.trace_dir or "output/traces/agent"
         directory = Path(trace_dir)
         directory.mkdir(parents=True, exist_ok=True)
         name = (
@@ -434,6 +470,7 @@ class RetrievalAgent:
                 self._consume_usage(response.get("usage"))
                 tool_calls = response.get("tool_calls") or []
                 if tool_calls:
+                    tool_call = tool_calls[0]
                     function = tool_calls[0].get("function") or {}
                     name = str(function.get("name") or "")
                     raw_args = function.get("arguments") or "{}"
@@ -445,11 +482,31 @@ class RetrievalAgent:
                         )
                     except (TypeError, ValueError):
                         args = {}
-                    return name, args, {"protocol": "tools"}
+                    assistant_message = dict(response.get("message") or {})
+                    assistant_message["role"] = "assistant"
+                    assistant_message["tool_calls"] = tool_calls
+                    return (
+                        name,
+                        args,
+                        {
+                            "protocol": "tools",
+                            "assistant_message": assistant_message,
+                            "tool_call_id": str(tool_call.get("id") or ""),
+                        },
+                    )
                 content = response.get("content")
                 parsed = self._parse_action(content)
                 if parsed is not None:
-                    return parsed[0], parsed[1], {"protocol": "tools"}
+                    assistant_message = dict(response.get("message") or {})
+                    assistant_message["role"] = "assistant"
+                    return (
+                        parsed[0],
+                        parsed[1],
+                        {
+                            "protocol": "tools",
+                            "assistant_message": assistant_message,
+                        },
+                    )
             if protocol == "tools":
                 return "", {}, {"protocol": "tools"}
         json_messages = list(messages)
@@ -675,28 +732,38 @@ class RetrievalAgent:
                 continue
             selected.append(chunk)
         parts = []
+        evidence_parts = []
         remaining = max_chars
         for chunk in selected:
-            piece = "[PDF 页 %s]\n%s" % (
-                chunk.get("page_start"),
-                chunk.get("text") or "",
-            )
-            if len(piece) > remaining:
+            label = "[PDF 页 %s]\n" % chunk.get("page_start")
+            raw_text = str(chunk.get("text") or "")
+            content_limit = max(0, remaining - len(label))
+            raw_piece = raw_text[:content_limit]
+            piece = label + raw_piece
+            if len(raw_text) > len(raw_piece):
                 piece = piece[:remaining]
             if piece:
                 parts.append(piece)
+                evidence_parts.append(raw_piece)
                 remaining -= len(piece)
             if remaining <= 0:
                 break
         text = "\n\n".join(parts)
+        evidence_text = "\n\n".join(evidence_parts)
         self.seen_reads.add(key)
-        evidence_text = str(self.evidence.get(node_id, {}).get("text") or "")
-        if text and text not in evidence_text:
+        existing_text = str(
+            self.evidence.get(node_id, {}).get("text") or ""
+        )
+        if evidence_text and evidence_text not in existing_text:
             self.evidence[node_id] = {
                 "node_id": node_id,
                 "page_start": page_start or node.get("page_start"),
                 "page_end": page_end or node.get("page_end"),
-                "text": evidence_text + ("\n" if evidence_text else "") + text,
+                "text": (
+                    existing_text
+                    + ("\n" if existing_text else "")
+                    + evidence_text
+                ),
             }
         return {
             "node_id": node_id,
@@ -738,33 +805,95 @@ class RetrievalAgent:
             "finish_step": step,
         }
 
-    def _forced_finish(self, step: int, reason: str) -> Dict[str, Any]:
-        citations = []
-        for evidence in list(self.evidence.values())[:3]:
-            text = str(evidence.get("text") or "").strip()
-            if not text:
-                continue
-            citations.append(
-                {
-                    "node_id": evidence["node_id"],
-                    "page_start": evidence.get("page_start"),
-                    "page_end": evidence.get("page_end"),
-                    "quote": text[:120],
-                }
-            )
-        answer = (
-            "未能在预算内完成可靠综合。已保留检索到的证据，"
-            "请根据引用人工核对。"
-        )
-        result = self._finish(
+    def _forced_finish(
+        self,
+        question: str,
+        step: int,
+        reason: str,
+        *,
+        protocol: str,
+    ) -> Dict[str, Any]:
+        messages = [
             {
-                "answer": answer,
-                "answerable": bool(citations),
-                "citations": citations,
+                "role": "system",
+                "content": (
+                    "推理预算已耗尽。现在只允许调用 finish；"
+                    "只能依据已读证据表作答，没有足够证据时 answerable=false。"
+                    "引用 quote 必须逐字来自证据文本。证据表：\n%s"
+                    % self._evidence_table()
+                ),
             },
-            forced=True,
-            step=step,
-        )
+            {"role": "user", "content": "问题：%s" % question},
+        ]
+        args: Optional[Dict[str, Any]] = None
+        self.llm_calls += 1
+        if protocol in {"auto", "tools"}:
+            response = self.gateway.chat_with_tools(
+                messages,
+                [FINISH_TOOL],
+                tool_choice={
+                    "type": "function",
+                    "function": {"name": "finish"},
+                },
+            )
+            if response is not None:
+                self._consume_usage(response.get("usage"))
+                for tool_call in response.get("tool_calls") or []:
+                    function = tool_call.get("function") or {}
+                    if function.get("name") != "finish":
+                        continue
+                    raw_args = function.get("arguments") or "{}"
+                    try:
+                        parsed = (
+                            json.loads(raw_args)
+                            if isinstance(raw_args, str)
+                            else dict(raw_args)
+                        )
+                    except (TypeError, ValueError):
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        args = parsed
+                        break
+        else:
+            json_messages = list(messages)
+            json_messages[0] = {
+                "role": "system",
+                "content": (
+                    json_messages[0]["content"]
+                    + "\n只输出 JSON：{\"action\":\"finish\",\"args\":{"
+                    "\"answer\":\"...\",\"answerable\":true,"
+                    "\"citations\":[...]}}。"
+                ),
+            }
+            parsed = self.gateway._chat_json(
+                json_messages,
+                self.config.llm_model,
+                "检索 Agent（强制 finish）",
+            )
+            self.tokens += sum(
+                estimate_tokens(str(message.get("content") or ""))
+                for message in json_messages
+            )
+            if (
+                isinstance(parsed, dict)
+                and parsed.get("action") == "finish"
+                and isinstance(parsed.get("args"), dict)
+            ):
+                args = parsed["args"]
+        if args is None:
+            result = {
+                "answer": "预算耗尽，且模型未返回可用的 finish 结果。",
+                "answerable": False,
+                "citations": [],
+                "forced_finish": True,
+                "finish_step": step,
+                "finish_reason": reason,
+                "finish_protocol": protocol,
+            }
+        else:
+            result = self._finish(args, forced=True, step=step)
+            result["finish_reason"] = reason
+            result["finish_protocol"] = protocol
         result["finish_reason"] = reason
         self._trace(
             {
@@ -772,6 +901,9 @@ class RetrievalAgent:
                 "step": step,
                 "reason": reason,
                 "evidence_nodes": list(self.evidence),
+                "protocol": protocol,
+                "answerable": result["answerable"],
+                "llm_calls": self.llm_calls,
             }
         )
         return result
