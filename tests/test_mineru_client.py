@@ -27,7 +27,7 @@ class LocalContentConversionTest(unittest.TestCase):
                     "blocks": [
                         {
                             "type": "doc_title",
-                            "content": "书名",
+                            "content": "**书名**",
                             "level": 1,
                             "bbox": [0.1, 0.2, 0.8, 0.3],
                         },
@@ -39,7 +39,7 @@ class LocalContentConversionTest(unittest.TestCase):
                         },
                         {
                             "type": "index",
-                            "content": "- 第一节 58\n- 第二节 …… 63",
+                            "content": "- **第一节** 58\n- 第二节 …… 63",
                         },
                         {
                             "type": "page_number",
@@ -63,6 +63,7 @@ class LocalContentConversionTest(unittest.TestCase):
             if "第一节" in block.text
         )
         self.assertIn("........................", index_text)
+        self.assertNotIn("**", index_text)
         self.assertTrue(index_text.endswith("63"))
         page_number = next(
             block.text

@@ -208,6 +208,7 @@ def _normalize_index_text(text: str) -> str:
         line = re.sub(r"^\s*[-*]\s*", "", raw_line).strip()
         if not line:
             continue
+        line = line.replace("**", "").strip()
         match = re.match(r"^(.*?)(?:\s*[…\.·\s]+)?\s*(\d+)\s*$", line)
         if match:
             title = match.group(1).rstrip(" .·")
@@ -253,6 +254,8 @@ def canonicalize_local_content(data: Mapping[str, Any]) -> Any:
             raw_type = str(raw.get("type") or "")
             block_type = type_map.get(raw_type, raw_type)
             text = _local_text(raw.get("content"))
+            if block_type == "title":
+                text = text.replace("**", "").strip()
             if raw_type == "index":
                 text = _normalize_index_text(text)
             elif block_type == "page_number":
