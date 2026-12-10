@@ -97,6 +97,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--page-heuristic-threshold", type=float)
     parser.add_argument("--page-number-base", type=int)
     parser.add_argument("--max-lookahead", type=int)
+    parser.add_argument("--matcher-mode", choices=["greedy", "dp"])
+    parser.add_argument("--dp-window", type=int)
     parser.add_argument("--max-page-chars", type=int)
     parser.add_argument("--max-llm-pages", type=int)
     parser.add_argument("--dpi", dest="render_dpi", type=int)

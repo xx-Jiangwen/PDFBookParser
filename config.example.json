@@ -38,6 +38,8 @@
   "strong_threshold": 0.68,
   "weak_threshold": 0.45,
   "max_lookahead": 0,
+  "matcher_mode": "greedy",
+  "dp_window": 0,
   "page_number_base": 1,
   "refine_levels": true,
   "catalog_gap_fill": true,

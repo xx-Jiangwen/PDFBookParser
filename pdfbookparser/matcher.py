@@ -2,8 +2,8 @@
 
 匹配流程：
 
-* Forward-only 顺序前向强匹配；
-* 未匹配目录项在“前一个已匹配正文标题 / 后一个已匹配正文标题”区间内降阈值弱匹配；
+* ``greedy``：Forward-only 顺序前向强匹配，再在相邻锚点区间内做弱匹配；
+* ``dp``：以强/弱阈值为边条件，最大化单调配对总分的动态规划；
 * 一对一约束：每个目录标题至多匹配一个正文标题，每个正文标题只出现一次。
 """
 
@@ -102,6 +102,14 @@ class TitleMatcher:
             stats["unmatched_content_indices"] = list(range(len(content_titles)))
             return matches, content_blocks, stats
 
+        if self.config.matcher_mode == "dp":
+            return self._match_dp(
+                catalog_titles,
+                content_titles,
+                content_blocks,
+                toc_page_indices,
+            )
+
         content_matched = [False] * len(content_titles)
         pointer = 0
         strong_count = 0
@@ -178,6 +186,138 @@ class TitleMatcher:
                 content_matched[best_j] = True
                 weak_count += 1
 
+        return self._finish_matches(
+            matches,
+            catalog_titles,
+            content_titles,
+            content_blocks,
+            strong_count=strong_count,
+            weak_count=weak_count,
+        )
+
+    def _match_dp(
+        self,
+        catalog_titles: List[str],
+        content_titles: List[str],
+        content_blocks: List[Block],
+        toc_page_indices: Set[int],
+    ) -> Tuple[List[HeadingMatch], List[Block], Dict[str, object]]:
+        """Maximize the sum of monotonic pair scores with deterministic ties."""
+        catalog_count = len(catalog_titles)
+        content_count = len(content_titles)
+        first_toc_page = min(toc_page_indices) if toc_page_indices else None
+        window = self.config.dp_window
+
+        # dp[i][j] is the best score for catalog[:i] and content[:j].
+        # The predecessor codes give ties the required priority:
+        # pair > skip content > skip catalog.
+        dp = [[0.0] * (content_count + 1) for _ in range(catalog_count + 1)]
+        predecessor = [[0] * (content_count + 1) for _ in range(catalog_count + 1)]
+        for i in range(1, catalog_count + 1):
+            center = round(i * content_count / float(catalog_count))
+            for j in range(1, content_count + 1):
+                best = dp[i - 1][j]
+                direction = 1  # skip a catalog item
+
+                if dp[i][j - 1] >= best:
+                    best = dp[i][j - 1]
+                    direction = 2  # skip a content heading
+
+                if window > 0 and abs(j - center) > window:
+                    dp[i][j] = best
+                    predecessor[i][j] = direction
+                    continue
+                if not catalog_titles[i - 1].strip():
+                    dp[i][j] = best
+                    predecessor[i][j] = direction
+                    continue
+
+                pair = self._pair_score(
+                    i - 1,
+                    j - 1,
+                    catalog_titles,
+                    content_titles,
+                )
+                threshold = self.config.weak_threshold
+                if (
+                    first_toc_page is not None
+                    and content_blocks[j - 1].page_idx < first_toc_page
+                ):
+                    threshold = self.config.strong_threshold
+                if pair[2] < threshold:
+                    dp[i][j] = best
+                    predecessor[i][j] = direction
+                    continue
+
+                paired = dp[i - 1][j - 1] + pair[2]
+                if paired >= best:
+                    best = paired
+                    direction = 0  # pair
+                dp[i][j] = best
+                predecessor[i][j] = direction
+
+        pairs: List[Tuple[int, int]] = []
+        i = catalog_count
+        j = content_count
+        while i > 0 and j > 0:
+            direction = predecessor[i][j]
+            if direction == 0:
+                pairs.append((i - 1, j - 1))
+                i -= 1
+                j -= 1
+            elif direction == 2:
+                j -= 1
+            else:
+                i -= 1
+        pairs.reverse()
+
+        matches: List[HeadingMatch] = [
+            HeadingMatch(toc_index=index, content_index=-1, score=0.0, kind="none")
+            for index in range(catalog_count)
+        ]
+        strong_count = 0
+        weak_count = 0
+        for catalog_index, content_index in pairs:
+            semantic, text, fused = self._pair_score(
+                catalog_index,
+                content_index,
+                catalog_titles,
+                content_titles,
+            )
+            strong = fused >= self.config.strong_threshold
+            kind = "strong" if strong else "weak"
+            matches[catalog_index] = HeadingMatch(
+                toc_index=catalog_index,
+                content_index=content_index,
+                score=fused,
+                kind=kind,
+                semantic=semantic,
+                text=text,
+            )
+            if strong:
+                strong_count += 1
+            else:
+                weak_count += 1
+
+        return self._finish_matches(
+            matches,
+            catalog_titles,
+            content_titles,
+            content_blocks,
+            strong_count=strong_count,
+            weak_count=weak_count,
+        )
+
+    def _finish_matches(
+        self,
+        matches: List[HeadingMatch],
+        catalog_titles: List[str],
+        content_titles: List[str],
+        content_blocks: List[Block],
+        *,
+        strong_count: int,
+        weak_count: int,
+    ) -> Tuple[List[HeadingMatch], List[Block], Dict[str, object]]:
         stats = self._stats(matches, content_titles)
         unmatched_candidates = {}
         for catalog_index, match in enumerate(matches):
