@@ -2,10 +2,14 @@
 
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from pdfbookparser.config import Config
+from pdfbookparser.llm import ModelGateway
 from pdfbookparser.retrieval.backend import SqliteBackend
 from pdfbookparser.retrieval.indexer import index_document
 from pdfbookparser.retrieval.rerank import (
@@ -41,6 +45,62 @@ class FakeRerankGateway:
 
 
 class RerankTest(unittest.TestCase):
+    def test_request_watchdog_closes_blocked_stream(self):
+        config = Config(
+            llm_timeout=1.0,
+            llm_stream=True,
+        )
+        gateway = ModelGateway(config)
+        closed = threading.Event()
+
+        class BlockingResponse:
+            def read(self):
+                closed.wait(3)
+                raise TimeoutError("watchdog closed response")
+
+            def close(self):
+                closed.set()
+
+        response = BlockingResponse()
+        timer = gateway._start_request_watchdog(response)
+        started = time.monotonic()
+        try:
+            with self.assertRaises(TimeoutError):
+                response.read()
+        finally:
+            timer.cancel()
+        self.assertTrue(closed.is_set())
+        self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_gateway_passes_hard_timeout_to_urlopen(self):
+        config = Config(
+            llm_base_url="https://example.invalid/v1",
+            llm_api_key="secret",
+            llm_model="fake",
+            llm_timeout=180.0,
+        )
+        gateway = ModelGateway(config)
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"choices":[],"usage":{}}'
+
+        with patch(
+            "pdfbookparser.llm.urllib.request.urlopen",
+            return_value=Response(),
+        ) as urlopen:
+            gateway._post(
+                "https://example.invalid/v1/chat/completions",
+                {"model": "fake"},
+            )
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 180.0)
+
     def test_rerank_uses_dashscope_payload_and_caches_success(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = Config(
