@@ -3,6 +3,7 @@
 import unittest
 
 from pdfbookparser.retrieval.structqa import (
+    _query_intent_valid,
     build_template_questions,
     extract_numbers,
     score_structqa_answer,
@@ -69,6 +70,27 @@ class StructureBackend:
 
 
 class StructQATest(unittest.TestCase):
+    def test_t5_scope_validation_accepts_title_between_chapter_and_scope(self):
+        self.assertTrue(
+            _query_intent_valid(
+                "T5",
+                "在第三章 相互作用——力中，重力如何测量？",
+            )
+        )
+        self.assertFalse(_query_intent_valid("T5", "重力如何测量？"))
+        self.assertTrue(
+            _query_intent_valid(
+                "T5",
+                "在《廉颇蔺相如列传 第二十一》中，廉颇为何负荆请罪？",
+            )
+        )
+        self.assertTrue(
+            _query_intent_valid(
+                "T6",
+                "A节和B节在说明测量方法时有什么相同与不同？",
+            )
+        )
+
     def test_template_generation_is_deterministic_and_gold_is_computed(self):
         backend = StructureBackend()
         first, dropped = build_template_questions(

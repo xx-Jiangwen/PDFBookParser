@@ -16,7 +16,7 @@ from ..similarity import normalize_title
 from .backend import RetrievalBackend
 PROMPT_VERSION = "p3d-structqa-v1"
 TEMPLATE_TARGET = 7
-LLM_TARGET = 7
+LLM_TARGET = 6
 _NON_BODY_RE = re.compile(
     r"目录|索引|版权|封面|封底|前言|序言|致同学|扉页|插图目录",
     re.IGNORECASE,
@@ -417,6 +417,7 @@ def build_template_questions(
         dropped["no_qualified_term"] += 1
     _rng(seed, book_id, "T4terms").shuffle(term_rows)
     seen_terms = set()
+    chosen_t4_rows = []
     for row in term_rows:
         term = row["term"]
         if any(term in previous or previous in term for previous in seen_terms):
@@ -446,6 +447,16 @@ def build_template_questions(
                 generator="template",
             )
         )
+        chosen_t4_rows.append(
+            {
+                "row": row,
+                "template_index": (
+                    T4_TEMPLATES.index(template)
+                    if template in T4_TEMPLATES
+                    else 0
+                ),
+            }
+        )
         if len(
             [
                 item
@@ -454,6 +465,52 @@ def build_template_questions(
             ]
         ) >= per_type:
             break
+    if (
+        selected_t4_count := sum(
+            question["type"] == "T4" for question in questions
+        )
+    ) < per_type:
+        existing_t4_text = {
+            question["text"]
+            for question in questions
+            if question["type"] == "T4"
+        }
+        added = 0
+        for chosen in chosen_t4_rows:
+            row = chosen["row"]
+            for offset in range(1, len(T4_TEMPLATES)):
+                template = T4_TEMPLATES[
+                    (chosen["template_index"] + offset)
+                    % len(T4_TEMPLATES)
+                ]
+                text = template.format(term=row["term"])
+                if text in existing_t4_text:
+                    continue
+                node = row["node"]
+                chunk = row["chunk"]
+                question = _question_base(
+                    "T4",
+                    text,
+                    {
+                        "node_id": node["node_id"],
+                        "title": node["title"],
+                        "chapter": (
+                            _chapter_node(node, node_map) or node
+                        ).get("title"),
+                        "page_start": row["page_start"],
+                        "chunk_id": chunk["chunk_id"],
+                        "term": row["term"],
+                    },
+                    generator="template",
+                )
+                question["variant_of_term"] = row["term"]
+                questions.append(question)
+                existing_t4_text.add(text)
+                added += 1
+                if selected_t4_count + added >= per_type:
+                    break
+            if selected_t4_count + added >= per_type:
+                break
     existing_text = {question["text"] for question in questions}
     fill_nodes = list(locatable)
     _rng(seed, book_id, "fill-locators").shuffle(fill_nodes)
@@ -507,9 +564,23 @@ def _query_intent_valid(qtype: str, question: str) -> bool:
     if len(text) < 8 or len(text) > 180:
         return False
     if qtype == "T5":
-        return bool(re.search(r"章(?:中|里|内)", text))
+        return bool(
+            re.search(
+                r"章[^。！？\n]{0,30}(?:中|里|内)",
+                text,
+            )
+            or re.search(
+                r"在《[^》]+》[^。！？\n]{0,20}(?:中|里|内)",
+                text,
+            )
+        )
     if qtype == "T6":
-        return bool(re.search(r"比较|异同|对比|共同点|不同点", text))
+        return bool(
+            re.search(
+                r"比较|异同|对比|共同点|不同点|相同|不同|区别",
+                text,
+            )
+        )
     return False
 
 
@@ -630,6 +701,7 @@ def generate_llm_questions(
     gateway: Any,
     config: Config,
     cache: Any,
+    generation_model: Optional[str] = None,
     seed: int,
     target: int = LLM_TARGET,
     max_concurrency: int = 4,
@@ -651,6 +723,7 @@ def generate_llm_questions(
         "too_generic": 0,
         "missing_llm_candidates": 0,
     }
+    selected_generation_model = generation_model or config.llm_model
 
     t5_candidates = []
     for question in sorted(
@@ -665,7 +738,7 @@ def generate_llm_questions(
         if chapter is None:
             continue
         t5_candidates.append((chapter, question))
-    t5_candidates = t5_candidates[: max(target + 2, 8)]
+    t5_candidates = t5_candidates[: max(target + 3, 9)]
 
     sibling_pairs = []
     by_parent: Dict[str, List[Mapping[str, Any]]] = {}
@@ -683,7 +756,7 @@ def generate_llm_questions(
     for index in range(len(chapters) - 1):
         sibling_pairs.append((chapters[index], chapters[index + 1]))
     _rng(seed, book_id, "T6pairs").shuffle(sibling_pairs)
-    sibling_pairs = sibling_pairs[: max(target + 2, 8)]
+    sibling_pairs = sibling_pairs[: max(target + 1, 6)]
 
     def run_one(kind: str, payload: Any) -> Optional[Dict[str, Any]]:
         if kind == "T5":
@@ -733,7 +806,7 @@ def generate_llm_questions(
             }
             source_question = None
         generated, _record = cache.get_or_create(
-            model=config.llm_model,
+            model=selected_generation_model,
             messages=messages,
             purpose="P3d %s 结构问题生成" % kind,
         )
@@ -743,7 +816,7 @@ def generate_llm_questions(
         if not _query_intent_valid(kind, question_text):
             return {"drop": "invalid_intent"}
         validation, _record = cache.get_or_create(
-            model=config.llm_model,
+            model=selected_generation_model,
             messages=_validation_messages(
                 kind,
                 question_text,
@@ -1136,6 +1209,7 @@ def generate_structqa_dataset(
     out_path: str,
     max_concurrency: int = 4,
     deterministic_only: bool = False,
+    generation_model: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Generate one book's T1-T6 dataset and its review worksheet."""
     template_questions, template_dropped = build_template_questions(
@@ -1160,6 +1234,7 @@ def generate_structqa_dataset(
             gateway=gateway,
             config=config,
             cache=cache,
+            generation_model=generation_model,
             seed=seed,
             max_concurrency=max_concurrency,
         )
@@ -1183,9 +1258,9 @@ def generate_structqa_dataset(
         "generator_version": PROMPT_VERSION,
         "index_fingerprint": structqa_index_fingerprint(backend, book_id),
         "seed": seed,
-        "model": config.llm_model,
-        "generation_model": config.llm_model,
-        "validation_model": config.llm_model,
+        "model": generation_model or config.llm_model,
+        "generation_model": generation_model or config.llm_model,
+        "validation_model": generation_model or config.llm_model,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "stats": {
             "questions": len(questions),
