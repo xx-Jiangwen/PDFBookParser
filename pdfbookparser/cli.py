@@ -597,6 +597,8 @@ def main(argv: Optional[list] = None) -> int:
         from .retrieval_experiments import p3b2_main
 
         return p3b2_main(arguments[1:])
+    if arguments[:1] == ["retrieval"]:
+        return _run_retrieval_command(arguments[1:])
     if arguments[:1] and arguments[0] in {
         "index",
         "search",

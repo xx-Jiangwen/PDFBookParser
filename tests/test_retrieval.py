@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from pdfbookparser.config import Config
+from pdfbookparser.cli import build_retrieval_parser
 from pdfbookparser.retrieval.chunker import chunk_node_content
 from pdfbookparser.retrieval.backend import SqliteBackend
 from pdfbookparser.retrieval.indexer import index_document
@@ -65,6 +66,13 @@ class TokenizerTest(unittest.TestCase):
         expression = fts_query('加速 OR "x" & (')
         self.assertIn('"加速"', expression)
         self.assertNotIn("(", expression)
+
+    def test_retrieval_ask_parser(self):
+        args = build_retrieval_parser().parse_args(
+            ["ask", "问题", "--book-id", "book"]
+        )
+        self.assertEqual(args.retrieval_command, "ask")
+        self.assertEqual(args.question, "问题")
 
 
 class ChunkerTest(unittest.TestCase):

@@ -528,11 +528,18 @@ def search(
         if mode == "hybrid" and vector_error:
             response["warnings"].append(vector_error + "，已降级为 bm25")
             effective_mode = "bm25"
-        elif mode == "hybrid_hier" and vector_error:
+        elif (
+            mode == "hybrid_hier"
+            and vector_error
+            and effective.section_weight > 0
+        ):
             response["warnings"].append(
                 vector_error + "，已降级为 bm25 + 章节信号"
             )
             effective_mode = "bm25_hier"
+        elif mode == "hybrid_hier" and vector_error:
+            response["warnings"].append(vector_error + "，已降级为 bm25")
+            effective_mode = "bm25"
         else:
             effective_mode = mode
 
