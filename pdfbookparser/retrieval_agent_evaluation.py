@@ -1337,6 +1337,15 @@ def _route_table(route: Mapping[str, Any]) -> List[str]:
                     metrics.get("chapter_hit@3", 0),
                 )
             )
+    if route.get("significance"):
+        lines.extend(
+            [
+                "",
+                "### 路由显著性（对 hybrid）",
+                "",
+            ]
+        )
+        lines.extend(_significance_table(route["significance"]))
     lines.extend(
         [
             "",
@@ -1391,6 +1400,8 @@ def render_agent_report(report: Mapping[str, Any]) -> str:
         ),
         "- 样本：每本测试集 %s 题；总问题数 %s"
         % (report["sample"], report["question_count"]),
+        "- Agent 累计输入 token 预算：%s"
+        % report.get("agent_max_tokens", ""),
         "- 路由抽样：每本 dev %s / test %s；拒答抽样：每本 %s"
         % (
             report.get("route_dev_sample", ""),
@@ -1563,6 +1574,45 @@ def render_agent_report(report: Mapping[str, Any]) -> str:
             "",
         ]
     )
+    return "\n".join(lines)
+
+
+def render_failures_markdown(report: Mapping[str, Any]) -> str:
+    rows = []
+    for row in report.get("agent", {}).get("rows", []):
+        if row.get("system") != "S3":
+            continue
+        if (
+            row.get("evidence_hit")
+            and int(row.get("judge_score") or 0) >= 2
+            and not row.get("forced_finish")
+        ):
+            continue
+        rows.append(row)
+    lines = [
+        "# P3c 典型失败",
+        "",
+        "以下为 S3 的未命中、低分或强制结束样例；trace 保留完整动作。",
+        "",
+    ]
+    for row in rows[:5]:
+        lines.extend(
+            [
+                "## %s · %s" % (row["book_id"], row["qid"]),
+                "",
+                "- 问题：%s" % row["question"]["text"],
+                "- 证据命中：%s；判官分：%s；强制结束：%s"
+                % (
+                    row.get("evidence_hit"),
+                    row.get("judge_score"),
+                    row.get("forced_finish"),
+                ),
+                "- trace：%s" % row.get("trace_path"),
+                "- 答案：%s"
+                % str(row.get("result", {}).get("answer") or ""),
+                "",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -1867,6 +1917,7 @@ def run_agent_evaluation(
             ],
         },
         "sample": sample,
+        "agent_max_tokens": config.agent_max_tokens,
         "route_dev_sample": route_dev_sample,
         "route_test_sample": route_test_sample,
         "refusal_sample": refusal_sample,
@@ -1912,6 +1963,10 @@ def run_agent_evaluation(
     _write_call_log(
         out / "llm_calls.jsonl",
         list(gateway.call_records) + cached_records,
+    )
+    (out / "failures.md").write_text(
+        render_failures_markdown(report),
+        encoding="utf-8",
     )
     return report
 

@@ -253,6 +253,7 @@ class AgentEvaluationProtocolTest(unittest.TestCase):
                 },
             },
             "sample": 20,
+            "agent_max_tokens": 12000,
             "question_count": 40,
             "tools_probe": {"native_tools_supported": False},
             "token_estimate": {
