@@ -1,6 +1,6 @@
 """标题相似度计算。
 
-专利中使用两路相似度：
+标题匹配使用两路相似度：
 
 * 语义相似度：Embedding 向量的余弦相似度；
 * 文本相似度：去除空格后的归一化编辑距离。
@@ -56,7 +56,7 @@ def levenshtein(a: str, b: str) -> int:
 
 
 def text_similarity(a: str, b: str) -> float:
-    """专利中的文本相似度：1 - 编辑距离 / 最大长度。"""
+    """文本相似度：1 - 编辑距离 / 最大长度。"""
     left = strip_spaces(a)
     right = strip_spaces(b)
     if not left and not right:
