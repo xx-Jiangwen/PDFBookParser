@@ -271,6 +271,19 @@ python3 -m pdfbookparser eval run \
 
 检索评测从索引正文合成关键词、自然语言和改写问题，对比 BM25、向量、hybrid 与 hybrid_hier，并给出 Recall、nDCG、配对 bootstrap、消融、后端对等性和失败明细。数据集、缓存与报告同样只放本地 `output/eval/retrieval/`。命令、审核和指标定义见 [检索评测说明](docs/检索评测说明.md)。
 
+P3c 还提供目录路由和检索 Agent 评测：
+
+```bash
+python3 -m pdfbookparser eval agent \
+  --dataset output/eval/retrieval/physics-1.qa.json \
+            output/eval/retrieval/shiji-selected.qa.json \
+  --config config.local.json \
+  --llm-model qwen4-35b-a3b \
+  --llm-stream false
+```
+
+评测只用固定的 P3b 测试集抽样，比较单次 RAG、路由 RAG 与 ReAct Agent，并报告证据命中、引用校验、答案判分、跨书拒答和成本。协议和局限见 [检索评测说明](docs/检索评测说明.md)。
+
 ## 检索与 MCP
 
 默认使用 Elasticsearch 建立 `pdfbp_books`、`pdfbp_nodes`、`pdfbp_chunks` 三个共享索引；Elasticsearch 不可达时自动降级到 SQLite：
@@ -285,10 +298,10 @@ python3 -m pdfbookparser index \
 python3 -m pdfbookparser search "加速度的方向" \
   --config config.local.json \
   --db output/index/library.db \
-  --mode hybrid_hier
+  --mode hybrid
 ```
 
-`--config` 用于加载 Embedding 配置。未提供时 hybrid 会提示缺少查询向量并降级为 BM25；`vector` 模式会明确报错。支持 `bm25`、`vector`、`hybrid`、`hybrid_hier`，结果包含正文、面包屑、父/前/后/子节点和页码。
+`--config` 用于加载 Embedding 配置。未提供时 hybrid 会提示缺少查询向量并降级为 BM25；`vector` 模式会明确报错。支持 `bm25`、`vector`、`hybrid`、`hybrid_hier`、`route_hybrid`、`route_only`。所有模式都返回正文、面包屑、父/前/后/子节点和页码；`hybrid_hier` 是 `hybrid` 的兼容别名，响应的 `mode_resolved` 为 `hybrid`。
 
 ES BM25 使用 `ik_max_word` 主字段与字二元组子字段组合召回，不再设置
 会导致长自然语言查询空结果的字段级 `minimum_should_match`。固定
@@ -296,6 +309,28 @@ ES BM25 使用 `ik_max_word` 主字段与字二元组子字段组合召回，不
 `hybrid` 排序等价；层级路径和父/前/后/子节点仍随结果返回。
 
 HTTP 提供 `/api/library`、`/api/search`、`/api/toc`、`/api/section`，浏览器页面为 `search.html`。
+
+检索页的“问答”标签和 `POST /api/ask` 会先看目录，再选择、检索和阅读章节，最后返回带校验状态的页码引用。CLI 同样可用：
+
+```bash
+PDFBP_LLM_MODEL=qwen4-35b-a3b PDFBP_LLM_STREAM=false \
+python3 -m pdfbookparser retrieval ask "牛顿第二定律的内容是什么" \
+  --book-id physics-1 \
+  --config config.local.json \
+  --backend es
+```
+
+本地真实运行的一条输出（省略了后续明细）：
+
+```text
+答案：根据教材第四章第3节"牛顿第二定律"，牛顿第二定律的内容是：
+[1] physics-1:92 · PDF 页 99-100 · verified
+[2] physics-1:92 · PDF 页 100-100 · verified
+[3] physics-1:93 · PDF 页 100-101 · verified
+可回答：是 · 步数 5 · 38607ms
+```
+
+Agent 的每个观察按 `agent_observation_chars` 截断，已读证据表每步放回 system 上下文；同一节点和页码范围重复读取只返回提示。`agent_max_steps` 与 `agent_max_tokens` 到达上限时强制结束，只基于已读证据作答。没有证据时 `answerable=false`。引用由确定性代码检查正文子串、字二元组覆盖率和页码范围；未通过的引用保留但明确标为 `partial` 或 `unverified`。
 
 MCP stdio 服务：
 
@@ -305,6 +340,9 @@ claude mcp add pdfbookparser -- \
   --db "/absolute/path/to/output/index/library.db" \
   --config "/absolute/path/to/config.local.json"
 ```
+
+MCP 工具包括 `list_books`、`get_toc`、`search`、`read_section` 和
+`route_toc`。外部 Agent 已负责推理，因此 MCP 不暴露内部 `ask`。
 
 Elasticsearch 配置：
 
