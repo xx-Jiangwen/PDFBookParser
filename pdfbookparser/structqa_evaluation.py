@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime
 import hashlib
 import json
@@ -52,11 +53,41 @@ DEFAULT_P3B_DATASETS = (
     "output/eval/retrieval/physics-1.qa.json",
     "output/eval/retrieval/shiji-selected.qa.json",
 )
-SYSTEMS = ("S1", "S1-toc", "S2", "S3", "S4")
+SYSTEMS = ("S1", "S1-toc", "S3", "S4")
+DROPPED_SYSTEMS = (
+    {
+        "system": "S2",
+        "reason": (
+            "P3c 已显示 route_hybrid 相对 hybrid 无稳定收益；Agent 仍可通过 "
+            "route 工具使用目录路由，为避免重复且控制样本成本，P3d 不再单列 S2。"
+        ),
+    },
+)
 
 
 class QuotaExceeded(RuntimeError):
     """Stop immediately after a quota/auth failure."""
+
+
+class RequestFailure(RuntimeError):
+    """Stop after excessive transport failure without mixing models."""
+
+
+def _llm_failure_stats(gateway: ModelGateway) -> Dict[str, Any]:
+    records = [
+        record
+        for record in gateway.call_records
+        if record.get("channel") == "llm"
+    ]
+    failed = sum(bool(record.get("error")) for record in records)
+    return {
+        "calls_recorded": len(records),
+        "failed_attempts": failed,
+        "failure_rate": round(
+            failed / float(len(records)),
+            4,
+        ) if records else 0.0,
+    }
 
 
 def _mean(values: Iterable[Any]) -> float:
@@ -85,6 +116,37 @@ def _question_reference(question: Mapping[str, Any]) -> str:
         texts = question.get("gold_texts") or []
         return "\n\n".join(str(text) for text in texts)
     return str(question.get("gold_text") or "")
+
+
+def _stratified_test_sample(
+    questions: Sequence[Mapping[str, Any]],
+    count: int,
+) -> List[Dict[str, Any]]:
+    """Round-robin across types so a small core sample keeps every T1-T6."""
+    buckets = {}
+    for qtype in ("T1", "T2", "T3", "T4", "T5", "T6"):
+        values = [
+            dict(question)
+            for question in questions
+            if question.get("type") == qtype
+            and question.get("split") == "test"
+        ]
+        values.sort(
+            key=lambda question: hashlib.sha256(
+                str(question.get("qid") or "").encode("utf-8")
+            ).hexdigest()
+        )
+        buckets[qtype] = values
+    selected = []
+    while len(selected) < max(0, count):
+        added = False
+        for qtype in ("T1", "T2", "T3", "T4", "T5", "T6"):
+            if buckets[qtype] and len(selected) < count:
+                selected.append(buckets[qtype].pop(0))
+                added = True
+        if not added:
+            break
+    return selected
 
 
 def _rag_messages(
@@ -258,7 +320,13 @@ def _run_agent_answer(
         backend=backend,
         gateway=gateway,
         config=config,
-        protocol="auto",
+        protocol=(
+            "json"
+            if config.agent_protocol == "json"
+            or config.llm_stream is True
+            or str(config.llm_stream).lower() == "true"
+            else "auto"
+        ),
         trace_dir=trace_dir,
     )
     result = agent.ask(
@@ -398,28 +466,18 @@ def _citation_counts(
     }
 
 
-def _evaluate_structqa_task(
-    task: Tuple[Mapping[str, Any], Mapping[str, Any], str],
+def _score_structqa_result(
+    dataset: Mapping[str, Any],
+    question: Mapping[str, Any],
+    system: str,
+    result: Mapping[str, Any],
     *,
     backend: RetrievalBackend,
     gateway: Any,
     config: Config,
-    db: str,
     cache: PromptCache,
     trace_dir: str,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    dataset, question, system = task
-    result = _run_system_answer(
-        system,
-        question,
-        dataset=dataset,
-        backend=backend,
-        gateway=gateway,
-        config=config,
-        db=db,
-        cache=cache,
-        trace_dir=trace_dir,
-    )
     scores = score_structqa_answer(
         question,
         answer=str(result.get("answer") or ""),
@@ -467,6 +525,8 @@ def _evaluate_structqa_task(
         "route_decision": result.get("route_decision") or "direct",
         "route_reason": result.get("route_reason"),
         "adaptive_rule": result.get("adaptive_rule"),
+        "reused": bool(result.get("reused")),
+        "reused_from": result.get("reused_from"),
         "citations": _citation_counts(result.get("citations") or []),
         "trace_path": trace_path,
         "agent_trace_path": result.get("trace_path"),
@@ -483,6 +543,126 @@ def _evaluate_structqa_task(
             }
         )
     return row, records
+
+
+def _evaluate_structqa_task(
+    task: Tuple[Mapping[str, Any], Mapping[str, Any], str],
+    *,
+    backend: RetrievalBackend,
+    gateway: Any,
+    config: Config,
+    db: str,
+    cache: PromptCache,
+    trace_dir: str,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    dataset, question, system = task
+    result = _run_system_answer(
+        system,
+        question,
+        dataset=dataset,
+        backend=backend,
+        gateway=gateway,
+        config=config,
+        db=db,
+        cache=cache,
+        trace_dir=trace_dir,
+    )
+    return _score_structqa_result(
+        dataset,
+        question,
+        system,
+        result,
+        backend=backend,
+        gateway=gateway,
+        config=config,
+        cache=cache,
+        trace_dir=trace_dir,
+    )
+
+
+def _s4_from_precomputed(
+    question: Mapping[str, Any],
+    *,
+    s1_result: Mapping[str, Any],
+    s3_result: Mapping[str, Any],
+    threshold: float,
+) -> Dict[str, Any]:
+    def single_rag() -> Dict[str, Any]:
+        result = copy.deepcopy(dict(s1_result))
+        result["reused"] = True
+        result["reused_from"] = "S1"
+        return result
+
+    def agent(
+        *,
+        route_decision: str,
+        route_reason: str,
+    ) -> Dict[str, Any]:
+        result = copy.deepcopy(dict(s3_result))
+        result.update(
+            {
+                "reused": True,
+                "reused_from": "S3",
+                "route_decision": route_decision,
+                "route_reason": route_reason,
+            }
+        )
+        return result
+
+    result = run_adaptive(
+        str(question["text"]),
+        single_rag=single_rag,
+        agent=agent,
+        score_threshold=threshold,
+    )
+    result["system"] = "S4"
+    return result
+
+
+def _evaluate_structqa_question(
+    dataset: Mapping[str, Any],
+    question: Mapping[str, Any],
+    *,
+    backend: RetrievalBackend,
+    gateway: Any,
+    config: Config,
+    db: str,
+    cache: PromptCache,
+    trace_dir: str,
+) -> List[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
+    results = {}
+    for system in ("S1", "S1-toc", "S3"):
+        results[system] = _run_system_answer(
+            system,
+            question,
+            dataset=dataset,
+            backend=backend,
+            gateway=gateway,
+            config=config,
+            db=db,
+            cache=cache,
+            trace_dir=trace_dir,
+        )
+    results["S4"] = _s4_from_precomputed(
+        question,
+        s1_result=results["S1"],
+        s3_result=results["S3"],
+        threshold=config.adaptive_score_threshold,
+    )
+    return [
+        _score_structqa_result(
+            dataset,
+            question,
+            system,
+            results[system],
+            backend=backend,
+            gateway=gateway,
+            config=config,
+            cache=cache,
+            trace_dir=trace_dir,
+        )
+        for system in SYSTEMS
+    ]
 
 
 def _summarize_structqa(
@@ -628,6 +808,9 @@ def _summarize_structqa(
                     row["route_decision"] == "escalated"
                     for row in selected
                 ),
+                "reuse_rate": _mean(
+                    row.get("reused") for row in selected
+                ),
                 "by_type": by_type,
             }
     return summary
@@ -734,25 +917,17 @@ def evaluate_structqa_systems(
     samples = {}
     tasks = []
     for dataset in datasets:
-        questions = [
-            question
-            for question in _dataset_questions(dataset)
-            if question.get("split") == "test"
-        ]
-        questions.sort(
-            key=lambda question: hashlib.sha256(
-                str(question.get("qid") or "").encode("utf-8")
-            ).hexdigest()
+        questions = _stratified_test_sample(
+            _dataset_questions(dataset),
+            sample,
         )
-        questions = questions[: max(0, sample)]
         samples[str(dataset["book_id"])] = [
             question["qid"] for question in questions
         ]
         for question in questions:
-            for system in SYSTEMS:
-                tasks.append((dataset, question, system))
-    task_function = lambda task: _evaluate_structqa_task(
-        task,
+            tasks.append((dataset, question))
+    task_function = lambda task: _evaluate_structqa_question(
+        *task,
         backend=backend,
         gateway=gateway,
         config=config,
@@ -767,10 +942,15 @@ def evaluate_structqa_systems(
         evaluated = [task_function(task) for task in tasks]
     if gateway.quota_exhausted:
         raise QuotaExceeded("结构问答评测期间检测到额度耗尽")
-    rows = [row for row, _records in evaluated]
+    flattened = [
+        item
+        for question_rows in evaluated
+        for item in question_rows
+    ]
+    rows = [row for row, _records in flattened]
     cached_records = [
         record
-        for _row, records in evaluated
+        for _row, records in flattened
         for record in records
         if record.get("cache_hit")
     ]
@@ -1084,58 +1264,121 @@ def _p3b_rows(
             split,
         )
         for question in selected:
-            for system in systems:
-                tasks.append((dataset, question, system))
+            tasks.append((dataset, question))
 
     def run(task):
-        dataset, question, system = task
-        result = _run_system_answer(
-            system,
-            question,
-            dataset=dataset,
-            backend=backend,
-            gateway=gateway,
-            config=config,
-            db=db,
-            cache=cache,
-            trace_dir=trace_dir,
-        )
-        trace_path = _write_system_trace(
-            trace_dir,
-            system=system,
-            dataset=dataset,
-            question=question,
-            result=result,
-        )
-        hits = result.get("hits") or []
-        return {
-            "book_id": dataset["book_id"],
-            "qid": question["qid"],
-            "split": split,
-            "system": system,
-            "evidence_hit": _evidence_hit(
-                result.get("citations") or [],
+        dataset, question = task
+        results = {}
+        if "S1" in systems:
+            results["S1"] = _run_system_answer(
+                "S1",
                 question,
-            ),
-            "top_score": (
-                float(hits[0].get("score") or 0.0) if hits else None
-            ),
-            "answerable": bool(result.get("answerable")),
-            "route_decision": result.get("route_decision") or "direct",
-            "route_reason": result.get("route_reason"),
-            "steps": int(result.get("steps") or 0),
-            "tokens": int(result.get("tokens") or 0),
-            "elapsed_ms": int(result.get("elapsed_ms") or 0),
-            "trace_path": trace_path,
-            "question": question,
-            "result": result,
-        }
+                dataset=dataset,
+                backend=backend,
+                gateway=gateway,
+                config=config,
+                db=db,
+                cache=cache,
+                trace_dir=trace_dir,
+            )
+        if "S4" in systems:
+            def single_rag():
+                if "S1" in results:
+                    result = copy.deepcopy(dict(results["S1"]))
+                    result["reused"] = True
+                    result["reused_from"] = "S1"
+                    return result
+                return _run_rag_answer(
+                    "S1",
+                    question,
+                    dataset=dataset,
+                    backend=backend,
+                    gateway=gateway,
+                    config=config,
+                    db=db,
+                    cache=cache,
+                )
+
+            def agent(
+                *,
+                route_decision: str,
+                route_reason: str,
+            ):
+                return _run_agent_answer(
+                    question,
+                    dataset=dataset,
+                    backend=backend,
+                    gateway=gateway,
+                    config=config,
+                    db=db,
+                    trace_dir=trace_dir,
+                    route_decision=route_decision,
+                    route_reason=route_reason,
+                )
+
+            results["S4"] = run_adaptive(
+                str(question["text"]),
+                single_rag=single_rag,
+                agent=agent,
+                score_threshold=config.adaptive_score_threshold,
+            )
+            results["S4"]["system"] = "S4"
+        rows = []
+        for system in systems:
+            result = results[system]
+            trace_path = _write_system_trace(
+                trace_dir,
+                system=system,
+                dataset=dataset,
+                question=question,
+                result=result,
+            )
+            hits = result.get("hits") or []
+            rows.append(
+                {
+                    "book_id": dataset["book_id"],
+                    "qid": question["qid"],
+                    "split": split,
+                    "system": system,
+                    "evidence_hit": _evidence_hit(
+                        result.get("citations") or [],
+                        question,
+                    ),
+                    "top_score": (
+                        float(hits[0].get("score") or 0.0)
+                        if hits
+                        else None
+                    ),
+                    "answerable": bool(result.get("answerable")),
+                    "route_decision": (
+                        result.get("route_decision") or "direct"
+                    ),
+                    "route_reason": result.get("route_reason"),
+                    "reused": bool(result.get("reused")),
+                    "reused_from": result.get("reused_from"),
+                    "steps": int(result.get("steps") or 0),
+                    "tokens": int(result.get("tokens") or 0),
+                    "elapsed_ms": int(result.get("elapsed_ms") or 0),
+                    "trace_path": trace_path,
+                    "question": question,
+                    "result": result,
+                }
+            )
+        return rows
 
     if workers > 1 and len(tasks) > 1:
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            rows = list(executor.map(run, tasks))
+            rows = [
+                row
+                for question_rows in executor.map(run, tasks)
+                for row in question_rows
+            ]
     else:
-        rows = [run(task) for task in tasks]
+        rows = [
+            row
+            for task in tasks
+            for row in run(task)
+        ]
     if gateway.quota_exhausted:
         raise QuotaExceeded("P3b 单点问题检查期间检测到额度耗尽")
     return rows
@@ -1226,6 +1469,9 @@ def _summarize_p3b(
                 "rule_rate": _mean(
                     row["route_decision"] == "rule"
                     for row in selected
+                ),
+                "reuse_rate": _mean(
+                    row.get("reused") for row in selected
                 ),
                 "average_steps": _mean(
                     row["steps"] for row in selected
@@ -1395,13 +1641,14 @@ def estimate_p3d_tokens(
     p3b_datasets: Sequence[Mapping[str, Any]],
     backend: RetrievalBackend,
     config: Config,
+    generation_model: str,
     cache_dir: str,
     sample: int,
     generation_target: int = 7,
-    rerank_dev_sample: int = 40,
-    rerank_test_sample: int = 40,
-    threshold_dev_sample: int = 20,
-    p3b_test_sample: int = 15,
+    rerank_dev_sample: int = 20,
+    rerank_test_sample: int = 20,
+    threshold_dev_sample: int = 1,
+    p3b_test_sample: int = 6,
 ) -> Dict[str, Any]:
     """Conservative dry-run estimate; this function performs no model calls."""
     chunk_tokens = []
@@ -1435,7 +1682,10 @@ def estimate_p3d_tokens(
         else min(6000, average_chunk * 4)
     )
     book_count = len(structqa_datasets)
-    candidate_prompts_per_book = 2 * max(generation_target + 2, 8)
+    candidate_prompts_per_book = (
+        max(generation_target + 3, 9)
+        + max(generation_target + 1, 6)
+    )
     generation_input = book_count * candidate_prompts_per_book * (
         average_reference + 700
     )
@@ -1447,7 +1697,7 @@ def estimate_p3d_tokens(
         config.toc_prompt_max_chars // 2,
     )
     route_tokens = answer_queries * (average_toc + 300)
-    judge_calls = int(answer_queries * 0.35) * len(SYSTEMS)
+    judge_calls = int(answer_queries * 0.35) * (len(SYSTEMS) - 1)
     judge_tokens = judge_calls * (average_reference + 600)
     rerank_doc_tokens = average_chunk + 120
     rerank_work = len(p3b_datasets) * (
@@ -1460,11 +1710,11 @@ def estimate_p3d_tokens(
     p3b_tokens = p3b_test_count * (
         rag_tokens + config.agent_max_tokens + rag_tokens
     )
-    probes = 2 * (config.agent_max_tokens + 600)
+    probes = 2000
     planned_input = int(
         generation_input
-        + answer_queries * (rag_tokens + toc_answer_tokens + rag_tokens)
-        + answer_queries * 2 * config.agent_max_tokens
+        + answer_queries * (rag_tokens + toc_answer_tokens)
+        + answer_queries * config.agent_max_tokens
         + route_tokens
         + judge_tokens
         + rerank_tokens
@@ -1478,6 +1728,7 @@ def estimate_p3d_tokens(
         + p3b_test_count * 2 * 500
         + 500
     )
+    estimated_llm_input = planned_input - rerank_tokens
     prompt_cache_tokens = _prompt_cache_input_tokens(
         cache_dir,
         config.llm_model,
@@ -1489,16 +1740,18 @@ def estimate_p3d_tokens(
     known_cached = prompt_cache_tokens + rerank_cache_tokens
     return {
         "model": config.llm_model,
+        "generation_model": generation_model,
         "rerank_model": config.rerank_model,
         "same_model_for_answers_agent_judge": True,
+        "cache_key_ignores_stream_transport": True,
         "average_chunk_tokens": average_chunk,
         "average_toc_tokens": average_toc,
         "estimated_generation_input_tokens": int(generation_input),
         "estimated_generation_output_tokens": int(generation_output),
         "estimated_rerank_input_tokens": int(rerank_tokens),
         "estimated_system_input_tokens": int(
-            answer_queries * (rag_tokens + toc_answer_tokens + rag_tokens)
-            + answer_queries * 2 * config.agent_max_tokens
+            answer_queries * (rag_tokens + toc_answer_tokens)
+            + answer_queries * config.agent_max_tokens
         ),
         "estimated_judge_input_tokens": int(judge_tokens),
         "estimated_p3b_check_tokens": int(
@@ -1507,13 +1760,18 @@ def estimate_p3d_tokens(
         "estimated_input_tokens": planned_input,
         "estimated_output_tokens": planned_output,
         "estimated_total_tokens": planned_input + planned_output,
+        "estimated_llm_input_tokens": estimated_llm_input,
+        "estimated_llm_output_tokens": planned_output,
+        "estimated_llm_tokens": estimated_llm_input + planned_output,
+        "estimated_rerank_tokens": rerank_tokens,
         "prompt_cache_entries_by_model": prompt_cache_models(cache_dir),
         "known_cached_input_tokens": known_cached,
         "estimated_new_input_tokens": max(0, planned_input - known_cached),
         "estimate_is_conservative": True,
         "notes": [
-            "Agent 与 S4 均按 agent_max_tokens 上限估算",
-            "生成按每本 target+2 个 T5/T6 候选及独立校验估算",
+            "S4 复用 S3 结果，LLM 系统估算只包含一次 Agent 预算",
+            "结构评测不单列 S2 route_hybrid；Agent 仍可把 route 当工具调用",
+            "生成按每本 T5 候选 target+3、T6 候选 target+1 及独立校验估算",
             "重排开发集同时估算 N=10 与 N=20，测试集按 N=20",
             "不调用 LLM、Embedding 或重排接口，不写报告产物",
         ],
@@ -1579,6 +1837,153 @@ def _render_rerank_table(report: Mapping[str, Any]) -> List[str]:
         )
     lines.append("")
     return lines
+
+
+def _run_rerank_only(
+    datasets: Sequence[Mapping[str, Any]],
+    *,
+    backend: RetrievalBackend,
+    gateway: ModelGateway,
+    config: Config,
+    db: str,
+    output_dir: str,
+    seed: int,
+    bootstrap_iterations: int,
+    dev_sample: int,
+    test_sample: int,
+    estimate: Mapping[str, Any],
+    dry_run: bool,
+) -> Dict[str, Any]:
+    base = {
+        "dry_run": dry_run,
+        "only_rerank": True,
+        "model": config.rerank_model,
+        "sample": {"dev": dev_sample, "test": test_sample},
+        "token_estimate": {
+            "rerank_model": config.rerank_model,
+            "estimated_rerank_tokens": estimate.get(
+                "estimated_rerank_tokens",
+                0,
+            ),
+        },
+    }
+    if dry_run:
+        return base
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    probe = probe_rerank(
+        gateway,
+        cache_dir=config.rerank_cache_dir,
+    )
+    if not probe.get("supported"):
+        raise RequestFailure(
+            "qwen3-rerank 探测失败：%s" % probe.get("warning")
+        )
+    rerank = evaluate_reranking(
+        datasets,
+        backend=backend,
+        gateway=gateway,
+        config=config,
+        db=db,
+        seed=seed,
+        bootstrap_iterations=bootstrap_iterations,
+        dev_sample=dev_sample,
+        test_sample=test_sample,
+    )
+    report = {
+        "created_at": datetime.datetime.now(
+            datetime.timezone.utc
+        ).isoformat(),
+        "status": "complete",
+        "dry_run": False,
+        "only_rerank": True,
+        "provenance": {
+            "answer_model": None,
+            "agent_model": None,
+            "routing_model": None,
+            "judge_model": None,
+            "question_generation_model": None,
+            "rerank_model": config.rerank_model,
+        },
+        "rerank_probe": probe,
+        "token_estimate": base["token_estimate"],
+        "sample": base["sample"],
+        "rerank": rerank,
+        "cost": _cost(gateway, started),
+    }
+    lines = [
+        "# P3d 重排单独评测",
+        "",
+        "- 状态：complete",
+        "- 重排模型：%s" % config.rerank_model,
+        "- 探测：成功；探测结果为真实 API 返回",
+        "- 开发 / 测试：每本 %d / %d 题" % (dev_sample, test_sample),
+        "- dry-run 重排估算：%s token"
+        % base["token_estimate"]["estimated_rerank_tokens"],
+        "- 只运行检索重排，不运行作答系统、Agent、判官或 P3b 单点检查。",
+        "",
+    ]
+    lines.extend(_render_rerank_table(report))
+    if report.get("rerank_secondary"):
+        secondary = report["rerank_secondary"]
+        lines.extend(
+            [
+                "### 次级重排结果（额度已耗尽）",
+                "",
+                "- 模型：%s" % secondary.get("model"),
+                "- 真实结果 / 回退：%d / %d"
+                % (
+                    secondary.get("real_queries", 0),
+                    secondary.get("fallback_queries", 0),
+                ),
+                "- 该模型不计入主表，仅用于说明额度耗尽前的旧结果。",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "## 成本",
+            "",
+            "- 重排调用：%d；输入 token：%d；缓存命中：%d"
+            % (
+                report["cost"]["rerank_calls"],
+                report["cost"]["rerank_input_tokens"],
+                report["cost"]["rerank_cache_hits"],
+            ),
+            "- Embedding 调用：%d；耗时：%.1f 秒"
+            % (
+                report["cost"]["embedding_calls"],
+                report["cost"]["elapsed_seconds"],
+            ),
+            "",
+        ]
+    )
+    (out / "report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (out / "report.md").write_text("\n".join(lines), encoding="utf-8")
+    (out / "failures.md").write_text(
+        "# 重排失败说明\n\n"
+        + (
+            "无重排回退。"
+            if sum(
+                bool((row.get("rerank") or {}).get("fallback"))
+                for row in rerank["rows"]
+            )
+            == 0
+            else "存在重排回退，详见 report.json 的 warnings。"
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    _write_per_query(out / "per_query.jsonl", rerank["rows"])
+    _write_call_log(
+        out / "llm_calls.jsonl",
+        list(gateway.call_records),
+    )
+    return report
 
 
 def _render_system_table(report: Mapping[str, Any]) -> List[str]:
@@ -1719,6 +2124,8 @@ def render_structqa_report(report: Mapping[str, Any]) -> str:
             report["provenance"]["agent_model"],
             report["provenance"]["judge_model"],
         ),
+        "- T5/T6 生成与校验模型：%s"
+        % report["provenance"]["question_generation_model"],
         "- 重排模型：%s" % report["rerank_probe"]["model"],
         "- 结构问答测试抽样：每本 %s 题；P3b 单点测试：每本 %s 题"
         % (report["sample"], report["p3b_test_sample"]),
@@ -1727,7 +2134,25 @@ def render_structqa_report(report: Mapping[str, Any]) -> str:
             report["token_estimate"]["estimated_new_input_tokens"],
             report["cost"]["llm_input_tokens"],
         ),
+        "- LLM 记录调用 %d 次，失败 %d 次，失败率 %.4f"
+        % (
+            report.get("llm_failure_stats", {}).get("calls_recorded", 0),
+            report.get("llm_failure_stats", {}).get("failed_attempts", 0),
+            report.get("llm_failure_stats", {}).get("failure_rate", 0),
+        ),
         "- 所有作答、Agent、路由和判官使用同一模型；重排是独立检索模型。",
+        "- 流式传输：%s；PromptCache 键只含模型和消息，不含 stream 开关。"
+        % (
+            "是"
+            if report.get("llm_stream") is True
+            or str(report.get("llm_stream")).lower() == "true"
+            else "否"
+        ),
+        "- 系统：S1、S1-toc、S3、S4；%s"
+        % " ".join(
+            "%s 未运行：%s" % (item["system"], item["reason"])
+            for item in report["provenance"]["dropped_systems"]
+        ),
         "",
         "## 数据集",
         "",
@@ -1781,6 +2206,22 @@ def render_structqa_report(report: Mapping[str, Any]) -> str:
     )
     lines.append("")
     lines.extend(_render_rerank_table(report))
+    if report.get("rerank_secondary"):
+        secondary = report["rerank_secondary"]
+        lines.extend(
+            [
+                "### 次级重排结果（额度已耗尽）",
+                "",
+                "- 模型：%s" % secondary.get("model"),
+                "- 真实结果 / 回退：%d / %d"
+                % (
+                    secondary.get("real_queries", 0),
+                    secondary.get("fallback_queries", 0),
+                ),
+                "- 该模型不计入主表，仅用于说明额度耗尽前的旧结果。",
+                "",
+            ]
+        )
     lines.extend(_render_system_table(report))
     lines.extend(["## 配对 bootstrap", ""])
     lines.extend(
@@ -2075,6 +2516,8 @@ def run_structqa_evaluation(
     threshold_dev_sample: int,
     p3b_test_sample: int,
     dry_run: bool,
+    generation_model: str,
+    only_rerank: bool = False,
 ) -> Dict[str, Any]:
     started = time.monotonic()
     estimate = estimate_p3d_tokens(
@@ -2082,6 +2525,7 @@ def run_structqa_evaluation(
         p3b_datasets=p3b_datasets,
         backend=backend,
         config=config,
+        generation_model=generation_model,
         cache_dir=cache_dir,
         sample=sample,
         rerank_dev_sample=rerank_dev_sample,
@@ -2089,10 +2533,26 @@ def run_structqa_evaluation(
         threshold_dev_sample=threshold_dev_sample,
         p3b_test_sample=p3b_test_sample,
     )
+    if only_rerank:
+        return _run_rerank_only(
+            p3b_datasets,
+            backend=backend,
+            gateway=gateway,
+            config=config,
+            db=db,
+            output_dir=output_dir,
+            seed=seed,
+            bootstrap_iterations=bootstrap_iterations,
+            dev_sample=rerank_dev_sample,
+            test_sample=rerank_test_sample,
+            estimate=estimate,
+            dry_run=dry_run,
+        )
     if dry_run:
         return {
             "dry_run": True,
             "model": config.llm_model,
+            "generation_model": generation_model,
             "rerank_model": config.rerank_model,
             "sample": sample,
             "p3b_test_sample": p3b_test_sample,
@@ -2120,7 +2580,22 @@ def run_structqa_evaluation(
             gateway,
             cache_dir=config.rerank_cache_dir,
         )
-        tools_probe = probe_native_tools(gateway)
+        streaming_transport = (
+            config.llm_stream is True
+            or str(config.llm_stream).lower() == "true"
+        )
+        tools_probe = (
+            {
+                "native_tools_supported": False,
+                "skipped": True,
+                "reason": (
+                    "流式传输模式统一使用 JSON 动作协议，"
+                    "避免非流式 native tools 长请求"
+                ),
+            }
+            if streaming_transport or config.agent_protocol == "json"
+            else probe_native_tools(gateway)
+        )
         stage = "rerank"
         rerank = evaluate_reranking(
             p3b_datasets,
@@ -2147,6 +2622,16 @@ def run_structqa_evaluation(
             seed=seed,
             bootstrap_iterations=bootstrap_iterations,
         )
+        failure_stats = _llm_failure_stats(gateway)
+        if failure_stats["failure_rate"] > 0.10:
+            raise RequestFailure(
+                "LLM 传输失败率 %.4f 超过 10%%（%d/%d）"
+                % (
+                    failure_stats["failure_rate"],
+                    failure_stats["failed_attempts"],
+                    failure_stats["calls_recorded"],
+                )
+            )
         stage = "p3b"
         p3b = evaluate_p3b_single_point(
             p3b_datasets,
@@ -2162,8 +2647,21 @@ def run_structqa_evaluation(
             seed=seed,
             bootstrap_iterations=bootstrap_iterations,
         )
+        failure_stats = _llm_failure_stats(gateway)
+        if failure_stats["failure_rate"] > 0.10:
+            raise RequestFailure(
+                "LLM 传输失败率 %.4f 超过 10%%（%d/%d）"
+                % (
+                    failure_stats["failure_rate"],
+                    failure_stats["failed_attempts"],
+                    failure_stats["calls_recorded"],
+                )
+            )
     except Exception as exc:
-        if gateway.quota_exhausted or isinstance(exc, QuotaExceeded):
+        if (
+            gateway.quota_exhausted
+            or isinstance(exc, (QuotaExceeded, RequestFailure))
+        ):
             path = _write_partial(
                 output_dir,
                 stage=stage,
@@ -2204,9 +2702,14 @@ def run_structqa_evaluation(
             "agent_model": config.llm_model,
             "routing_model": config.llm_model,
             "judge_model": config.llm_model,
+            "question_generation_model": generation_model,
+            "dropped_systems": list(DROPPED_SYSTEMS),
         },
         "sample": sample,
         "p3b_test_sample": p3b_test_sample,
+        "llm_stream": config.llm_stream,
+        "llm_timeout_seconds": config.llm_timeout,
+        "llm_failure_stats": _llm_failure_stats(gateway),
         "token_estimate": estimate,
         "rerank_probe": rerank_probe,
         "tools_probe": tools_probe,
@@ -2268,6 +2771,9 @@ def _config(args: argparse.Namespace) -> Config:
         overrides={
             "llm_model": args.llm_model,
             "llm_stream": args.llm_stream,
+            "llm_timeout": getattr(args, "llm_timeout", None),
+            "llm_max_retries": getattr(args, "llm_max_retries", None),
+            "agent_protocol": getattr(args, "agent_protocol", None),
             "rerank_model": getattr(args, "rerank_model", None),
             "rerank_candidates": getattr(args, "candidates", None),
             "rerank_cache_dir": getattr(args, "rerank_cache_dir", None),
@@ -2310,7 +2816,14 @@ def structqa_eval_main(argv: Optional[Sequence[str]] = None) -> int:
     gen.add_argument("--db", default="output/index/library.db")
     gen.add_argument("--config")
     gen.add_argument("--llm-model")
+    gen.add_argument("--generation-model")
     gen.add_argument("--llm-stream", choices=["auto", "true", "false"])
+    gen.add_argument("--llm-timeout", type=float)
+    gen.add_argument("--llm-max-retries", type=int)
+    gen.add_argument(
+        "--agent-protocol",
+        choices=["auto", "tools", "json"],
+    )
     _add_es_args(gen)
 
     review = subparsers.add_parser("review")
@@ -2320,15 +2833,16 @@ def structqa_eval_main(argv: Optional[Sequence[str]] = None) -> int:
     run = subparsers.add_parser("run")
     run.add_argument("--dataset", nargs="+", required=True)
     run.add_argument("--p3b-dataset", nargs="+", required=True)
-    run.add_argument("--sample", type=int, default=20)
-    run.add_argument("--p3b-test-sample", type=int, default=15)
-    run.add_argument("--threshold-dev-sample", type=int, default=20)
-    run.add_argument("--rerank-dev-sample", type=int, default=40)
-    run.add_argument("--rerank-test-sample", type=int, default=40)
+    run.add_argument("--sample", type=int, default=12)
+    run.add_argument("--p3b-test-sample", type=int, default=6)
+    run.add_argument("--threshold-dev-sample", type=int, default=1)
+    run.add_argument("--rerank-dev-sample", type=int, default=20)
+    run.add_argument("--rerank-test-sample", type=int, default=20)
     run.add_argument("--max-concurrency", type=int, default=4)
     run.add_argument("--bootstrap-iterations", type=int, default=2000)
     run.add_argument("--seed", type=int, default=20261209)
     run.add_argument("--dry-run", action="store_true")
+    run.add_argument("--only-rerank", action="store_true")
     run.add_argument("--rerank-model")
     run.add_argument("--candidates", type=int)
     run.add_argument(
@@ -2340,7 +2854,14 @@ def structqa_eval_main(argv: Optional[Sequence[str]] = None) -> int:
     run.add_argument("--db", default="output/index/library.db")
     run.add_argument("--config")
     run.add_argument("--llm-model")
+    run.add_argument("--generation-model")
     run.add_argument("--llm-stream", choices=["auto", "true", "false"])
+    run.add_argument("--llm-timeout", type=float)
+    run.add_argument("--llm-max-retries", type=int)
+    run.add_argument(
+        "--agent-protocol",
+        choices=["auto", "tools", "json"],
+    )
     run.add_argument(
         "--out",
         default=os.path.join(
@@ -2406,6 +2927,9 @@ def structqa_eval_main(argv: Optional[Sequence[str]] = None) -> int:
                     out_path=out_path,
                     max_concurrency=max(1, args.max_concurrency),
                     deterministic_only=args.deterministic_only,
+                    generation_model=(
+                        args.generation_model or config.llm_model
+                    ),
                 )
                 summaries.append(
                     {
@@ -2445,6 +2969,18 @@ def structqa_eval_main(argv: Optional[Sequence[str]] = None) -> int:
             threshold_dev_sample=max(0, args.threshold_dev_sample),
             p3b_test_sample=max(0, args.p3b_test_sample),
             dry_run=args.dry_run,
+            generation_model=(
+                args.generation_model
+                or next(
+                    (
+                        str(dataset.get("generation_model"))
+                        for dataset in structqa_datasets
+                        if dataset.get("generation_model")
+                    ),
+                    config.llm_model,
+                )
+            ),
+            only_rerank=args.only_rerank,
         )
         if report.get("dry_run"):
             print(json.dumps(report, ensure_ascii=False, indent=2))

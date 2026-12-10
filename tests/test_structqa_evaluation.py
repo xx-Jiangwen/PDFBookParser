@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 
 from pdfbookparser.config import Config
+from pdfbookparser.llm import ModelGateway
+from pdfbookparser.retrieval_evaluation import PromptCache
 from pdfbookparser.structqa_evaluation import (
     run_structqa_evaluation,
     select_adaptive_threshold,
@@ -14,6 +16,22 @@ from tests.test_structqa import StructureBackend
 
 
 class StructQAEvaluationTest(unittest.TestCase):
+    def test_prompt_cache_key_ignores_stream_transport_flag(self):
+        false_gateway = ModelGateway(
+            Config(llm_model="fake", llm_stream=False)
+        )
+        true_gateway = ModelGateway(
+            Config(llm_model="fake", llm_stream=True)
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            false_cache = PromptCache(temporary, false_gateway)
+            true_cache = PromptCache(temporary, true_gateway)
+            messages = [{"role": "user", "content": "same prompt"}]
+            self.assertEqual(
+                false_cache.key("fake", messages),
+                true_cache.key("fake", messages),
+            )
+
     def test_threshold_is_deterministic_and_uses_development_scores(self):
         rows = [
             {
@@ -77,12 +95,69 @@ class StructQAEvaluationTest(unittest.TestCase):
                 threshold_dev_sample=1,
                 p3b_test_sample=1,
                 dry_run=True,
+                generation_model="generator-model",
             )
             self.assertTrue(result["dry_run"])
             self.assertTrue(
                 result["token_estimate"][
                     "same_model_for_answers_agent_judge"
                 ]
+            )
+            self.assertFalse(output.exists())
+
+    def test_rerank_only_dry_run_skips_models_and_output(self):
+        question = {
+            "qid": "book:q0001",
+            "type": "T1",
+            "text": "第一章包含哪几节？",
+            "split": "test",
+            "gold": {
+                "node_id": "book:1",
+                "chunk_id": "book:1:0",
+                "page_start": 1,
+                "page_end": 1,
+            },
+        }
+        dataset = {
+            "book_id": "book",
+            "questions": [question],
+            "stats": {"type_counts": {"T1": 1}},
+        }
+
+        class NoCallGateway:
+            def __getattr__(self, name):
+                raise AssertionError("dry-run called gateway.%s" % name)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "rerank"
+            result = run_structqa_evaluation(
+                [dataset],
+                [dataset],
+                backend=StructureBackend(),
+                gateway=NoCallGateway(),
+                config=Config(
+                    llm_model="fake",
+                    rerank_model="qwen3-rerank",
+                ),
+                db="unused",
+                output_dir=str(output),
+                cache_dir=str(Path(temporary) / "cache"),
+                sample=1,
+                workers=1,
+                seed=1,
+                bootstrap_iterations=1,
+                rerank_dev_sample=1,
+                rerank_test_sample=1,
+                threshold_dev_sample=1,
+                p3b_test_sample=1,
+                dry_run=True,
+                generation_model="generator",
+                only_rerank=True,
+            )
+            self.assertTrue(result["only_rerank"])
+            self.assertEqual(
+                result["token_estimate"]["rerank_model"],
+                "qwen3-rerank",
             )
             self.assertFalse(output.exists())
 

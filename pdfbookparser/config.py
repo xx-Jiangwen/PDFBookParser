@@ -261,12 +261,12 @@ class Config:
     router_max_toc_chars: int = 6000
     router_min_confidence: float = 0.35
     router_cache_dir: str = "output/cache/retrieval"
-    rerank_model: str = "qwen3.7-text-rerank"
+    rerank_model: str = "qwen3-rerank"
     rerank_candidates: int = 20
     rerank_cache_dir: str = "output/cache/rerank"
     toc_prompt_max_chars: int = 6000
     adaptive_score_threshold: float = 0.0
-    retrieval_default_mode: str = "hybrid"
+    retrieval_default_mode: str = "hybrid_rerank"
     agent_observation_chars: int = 2500
     agent_finish_evidence_chars: int = 6000
     agent_max_steps: int = 6
