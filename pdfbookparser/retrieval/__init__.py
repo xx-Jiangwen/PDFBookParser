@@ -1,6 +1,7 @@
 """Structure-aware retrieval for parsed PDF books."""
 
 from .indexer import index_document
+from .agent import RetrievalAgent, ask, verify_citation
 from .backend import (
     QueryInput,
     RetrievalBackend,
@@ -9,12 +10,15 @@ from .backend import (
     select_backend,
 )
 from .search import SearchOptions, get_toc, list_books, read_section, search
+from .router import RouteResult, route
 from .store import connect_database, initialize_database
 
 __all__ = [
     "connect_database",
     "RetrievalBackend",
     "QueryInput",
+    "RetrievalAgent",
+    "RouteResult",
     "SearchOptions",
     "SqliteBackend",
     "create_backend",
@@ -24,5 +28,8 @@ __all__ = [
     "initialize_database",
     "list_books",
     "read_section",
+    "route",
     "search",
+    "ask",
+    "verify_citation",
 ]

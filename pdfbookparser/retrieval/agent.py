@@ -1,0 +1,800 @@
+"""ReAct retrieval agent with deterministic citation verification."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import unicodedata
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from ..config import Config
+from .backend import RetrievalBackend
+from .router import compact_toc, estimate_tokens, route
+from .search import search
+
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+TOOLS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_toc",
+            "description": "查看紧凑目录；可只展开一个子树。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "book_id": {"type": "string"},
+                    "node_id": {"type": "string"},
+                    "depth": {"type": "integer", "minimum": 1},
+                },
+                "required": ["book_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "route",
+            "description": "根据问题从目录中选择候选章节。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string"},
+                    "book_id": {"type": "string"},
+                    "k": {"type": "integer", "minimum": 1, "maximum": 10},
+                },
+                "required": ["question", "book_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search",
+            "description": "使用结构混合检索在全书或指定节点集合内查找正文。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "book_id": {"type": "string"},
+                    "node_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "top_k": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_section",
+            "description": "读取一节正文，可指定页码范围。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "page_start": {"type": "integer", "minimum": 1},
+                    "page_end": {"type": "integer", "minimum": 1},
+                    "max_chars": {
+                        "type": "integer",
+                        "minimum": 200,
+                        "maximum": 20000,
+                    },
+                },
+                "required": ["node_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "finish",
+            "description": "结束检索并提交答案、引用和是否可回答。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "answer": {"type": "string"},
+                    "answerable": {"type": "boolean"},
+                    "citations": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "node_id": {"type": "string"},
+                                "page_start": {"type": "integer"},
+                                "page_end": {"type": "integer"},
+                                "quote": {"type": "string"},
+                            },
+                            "required": [
+                                "node_id",
+                                "page_start",
+                                "page_end",
+                                "quote",
+                            ],
+                        },
+                    },
+                },
+                "required": ["answer", "answerable", "citations"],
+            },
+        },
+    },
+]
+
+
+def _normalize_text(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value or "")
+    return _WHITESPACE_RE.sub("", normalized).lower()
+
+
+def _bigrams(value: str) -> set:
+    if len(value) < 2:
+        return {value} if value else set()
+    return {value[index : index + 2] for index in range(len(value) - 1)}
+
+
+def verify_citation(
+    citation: Mapping[str, Any],
+    *,
+    backend: RetrievalBackend,
+) -> Dict[str, Any]:
+    """Verify one citation against node text and its declared page range."""
+    result = dict(citation)
+    node_id = str(citation.get("node_id") or "")
+    quote = str(citation.get("quote") or "")
+    try:
+        page_start = int(citation.get("page_start"))
+        page_end = int(citation.get("page_end"))
+    except (TypeError, ValueError):
+        page_start = 0
+        page_end = 0
+    node = backend.get_node(node_id)
+    if node is None:
+        result.update(
+            {
+                "status": "unverified",
+                "page_in_node": False,
+                "coverage": 0.0,
+                "reason": "节点不存在",
+            }
+        )
+        return result
+    node_start = int(node.get("page_start") or 0)
+    node_end = int(node.get("page_end") or node_start)
+    pages_valid = (
+        page_start > 0
+        and page_end >= page_start
+        and page_start >= node_start
+        and page_end <= node_end
+    )
+    chunks = backend.get_section_chunks(node_id)
+    eligible = []
+    for chunk in chunks:
+        chunk_start = int(chunk.get("page_start") or 0)
+        chunk_end = int(chunk.get("page_end") or chunk_start)
+        if page_start and page_end and chunk_end >= page_start and chunk_start <= page_end:
+            eligible.append(chunk)
+    source = _normalize_text(
+        "\n".join(str(chunk.get("text") or "") for chunk in eligible)
+    )
+    normalized_quote = _normalize_text(quote)
+    if normalized_quote and normalized_quote in source:
+        status = "verified"
+        coverage = 1.0
+        reason = "归一化后为引用范围内正文子串"
+    else:
+        quote_grams = _bigrams(normalized_quote)
+        source_grams = _bigrams(source)
+        coverage = (
+            len(quote_grams & source_grams) / float(len(quote_grams))
+            if quote_grams
+            else 0.0
+        )
+        if coverage >= 0.8:
+            status = "partial"
+            reason = "字二元组覆盖率不低于 0.8"
+        else:
+            status = "unverified"
+            reason = "引用不是正文子串且字二元组覆盖率低于 0.8"
+    if not eligible:
+        status = "unverified"
+        reason = "引用页码范围内没有该节点正文"
+    result.update(
+        {
+            "status": status,
+            "page_in_node": pages_valid,
+            "coverage": round(coverage, 4),
+            "reason": reason,
+        }
+    )
+    return result
+
+
+def _clip(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    suffix = "\n[已截断，可用 read_section 继续读]"
+    return text[: max(0, limit - len(suffix))] + suffix
+
+
+class RetrievalAgent:
+    """A bounded ReAct loop over the existing retrieval backend."""
+
+    def __init__(
+        self,
+        *,
+        db: str,
+        backend: RetrievalBackend,
+        gateway: Any,
+        config: Config,
+        protocol: str = "auto",
+        trace_dir: Optional[str] = None,
+    ):
+        if protocol not in {"auto", "tools", "json"}:
+            raise ValueError("protocol 必须是 auto、tools 或 json")
+        self.db = db
+        self.backend = backend
+        self.gateway = gateway
+        self.config = config
+        self.protocol = protocol
+        self.trace_dir = trace_dir
+        self.evidence: Dict[str, Dict[str, Any]] = {}
+        self.seen_reads = set()
+        self.transcript: List[Dict[str, str]] = []
+        self.steps_detail: List[Dict[str, Any]] = []
+        self.tokens = 0
+        self.llm_calls = 0
+        self.trace_path: Optional[str] = None
+        self._trace_handle = None
+
+    def ask(self, question: str, *, book_id: Optional[str] = None) -> Dict[str, Any]:
+        started = time.monotonic()
+        self._open_trace()
+        protocol = self.protocol
+        force_reason = ""
+        final: Optional[Dict[str, Any]] = None
+        for step_number in range(1, self.config.agent_max_steps + 1):
+            projected_tokens = sum(
+                estimate_tokens(str(message.get("content") or ""))
+                for message in self._messages(question, book_id)
+            )
+            if (
+                self.tokens >= self.config.agent_max_tokens
+                or self.tokens + projected_tokens
+                > self.config.agent_max_tokens
+            ):
+                force_reason = "累计输入 token 预算用尽"
+                final = self._forced_finish(step_number, force_reason)
+                break
+            action, args, call_record = self._next_action(
+                question,
+                book_id=book_id,
+                protocol=protocol,
+            )
+            if call_record.get("used_json"):
+                protocol = "json"
+            if action == "finish":
+                final = self._finish(args, forced=False, step=step_number)
+                break
+            step_started = time.monotonic()
+            observation = self._run_tool(action, args, question=question, book_id=book_id)
+            clipped = _clip(
+                json.dumps(observation, ensure_ascii=False),
+                self.config.agent_observation_chars,
+            )
+            self.transcript.append(
+                {
+                    "role": "user",
+                    "content": "动作：%s\n参数：%s\n观察：%s"
+                    % (
+                        action,
+                        json.dumps(args, ensure_ascii=False),
+                        clipped,
+                    ),
+                }
+            )
+            self._trace(
+                {
+                    "type": "step",
+                    "step": step_number,
+                    "action": action,
+                    "args": args,
+                    "observation": _clip(clipped, 500),
+                    "tokens": self.tokens,
+                    "elapsed_ms": int(
+                        (time.monotonic() - step_started) * 1000
+                    ),
+                    "protocol": call_record.get("protocol", protocol),
+                }
+            )
+            self.steps_detail.append(
+                {
+                    "step": step_number,
+                    "action": action,
+                    "args": args,
+                    "observation": _clip(clipped, 300),
+                    "tokens": self.tokens,
+                }
+            )
+        if final is None:
+            final = self._forced_finish(
+                self.config.agent_max_steps + 1,
+                "达到最大步数",
+            )
+        final.update(
+            {
+                "question": question,
+                "book_id": book_id,
+                "steps": len(
+                    [
+                        item for item in self.transcript
+                        if item.get("role") == "user"
+                    ]
+                ),
+                "tokens": self.tokens,
+                "llm_calls": self.llm_calls,
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                "trace_path": self.trace_path,
+                "steps_detail": self.steps_detail,
+            }
+        )
+        self._trace({"type": "summary", **final})
+        self._close_trace()
+        return final
+
+    def _open_trace(self) -> None:
+        trace_dir = self.trace_dir or "output/eval/agent/traces"
+        directory = Path(trace_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        name = (
+            datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            + "-"
+            + uuid.uuid4().hex[:8]
+            + ".jsonl"
+        )
+        path = directory / name
+        self.trace_path = str(path)
+        self._trace_handle = path.open("w", encoding="utf-8")
+
+    def _trace(self, record: Mapping[str, Any]) -> None:
+        if self._trace_handle is None:
+            return
+        self._trace_handle.write(
+            json.dumps(record, ensure_ascii=False) + "\n"
+        )
+        self._trace_handle.flush()
+
+    def _close_trace(self) -> None:
+        if self._trace_handle is not None:
+            self._trace_handle.close()
+            self._trace_handle = None
+
+    def _evidence_table(self) -> str:
+        if not self.evidence:
+            return "（尚无已读证据）"
+        lines = []
+        for node_id, evidence in self.evidence.items():
+            summary = _WHITESPACE_RE.sub(
+                " ",
+                str(evidence.get("text") or ""),
+            ).strip()[:80]
+            lines.append(
+                "%s | 页 %s-%s | %s"
+                % (
+                    node_id,
+                    evidence.get("page_start"),
+                    evidence.get("page_end"),
+                    summary,
+                )
+            )
+        return "\n".join(lines)
+
+    def _messages(self, question: str, book_id: Optional[str]) -> List[Dict[str, str]]:
+        system = (
+            "你是书籍检索 Agent。先看目录，再选择章节、检索和阅读，最后给出可核对答案。"
+            "只能依据观察中的正文作答；没有证据必须拒答。回答必须调用 finish。"
+            "引用 quote 必须逐字来自所引节点和页码范围。"
+            "已读证据表如下，不要重复读取同一范围：\n%s"
+            % self._evidence_table()
+        )
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": system},
+            {
+                "role": "user",
+                "content": "问题：%s\n目标书籍：%s"
+                % (question, book_id or "未指定"),
+            },
+        ]
+        messages.extend(self.transcript)
+        return messages
+
+    def _next_action(
+        self,
+        question: str,
+        *,
+        book_id: Optional[str],
+        protocol: str,
+    ) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+        messages = self._messages(question, book_id)
+        if protocol in {"auto", "tools"}:
+            response = self.gateway.chat_with_tools(messages, TOOLS)
+            self.llm_calls += 1
+            if response is not None:
+                self._consume_usage(response.get("usage"))
+                tool_calls = response.get("tool_calls") or []
+                if tool_calls:
+                    function = tool_calls[0].get("function") or {}
+                    name = str(function.get("name") or "")
+                    raw_args = function.get("arguments") or "{}"
+                    try:
+                        args = (
+                            json.loads(raw_args)
+                            if isinstance(raw_args, str)
+                            else dict(raw_args)
+                        )
+                    except (TypeError, ValueError):
+                        args = {}
+                    return name, args, {"protocol": "tools"}
+                content = response.get("content")
+                parsed = self._parse_action(content)
+                if parsed is not None:
+                    return parsed[0], parsed[1], {"protocol": "tools"}
+            if protocol == "tools":
+                return "", {}, {"protocol": "tools"}
+        json_messages = list(messages)
+        json_messages[0] = {
+            "role": "system",
+            "content": (
+                json_messages[0]["content"]
+                + "\n每步只输出 JSON：{\"thought\":\"...\",\"action\":\"工具名\","
+                "\"args\":{...}}。工具名只能是 get_toc、route、search、"
+                "read_section、finish。"
+            ),
+        }
+        parsed = self.gateway._chat_json(
+            json_messages,
+            self.config.llm_model,
+            "检索 Agent（JSON 动作）",
+        )
+        self.llm_calls += 1
+        self.tokens += sum(
+            estimate_tokens(str(message.get("content") or ""))
+            for message in json_messages
+        )
+        if isinstance(parsed, dict):
+            return (
+                str(parsed.get("action") or ""),
+                parsed.get("args") if isinstance(parsed.get("args"), dict) else {},
+                {"protocol": "json", "used_json": True},
+            )
+        return "", {}, {"protocol": "json", "used_json": True}
+
+    @staticmethod
+    def _parse_action(content: Any) -> Optional[Tuple[str, Dict[str, Any]]]:
+        if not isinstance(content, str):
+            return None
+        try:
+            parsed = json.loads(content)
+        except (TypeError, ValueError):
+            from ..llm import extract_json
+
+            parsed = extract_json(content)
+        if not isinstance(parsed, dict):
+            return None
+        action = str(parsed.get("action") or "")
+        args = parsed.get("args")
+        if not action or not isinstance(args, dict):
+            return None
+        return action, args
+
+    def _consume_usage(self, usage: Any) -> None:
+        if isinstance(usage, dict):
+            value = usage.get("prompt_tokens", usage.get("input_tokens"))
+            if value is not None:
+                try:
+                    self.tokens += int(value)
+                    return
+                except (TypeError, ValueError):
+                    pass
+        self.tokens += 1000
+
+    def _run_tool(
+        self,
+        action: str,
+        args: Mapping[str, Any],
+        *,
+        question: str,
+        book_id: Optional[str],
+    ) -> Any:
+        if action == "get_toc":
+            selected_book = str(args.get("book_id") or book_id or "")
+            if not selected_book:
+                return {"error": "get_toc 需要 book_id"}
+            depth = args.get("depth")
+            compact = compact_toc(
+                self.backend,
+                selected_book,
+                node_id=args.get("node_id"),
+                max_level=int(depth) if depth is not None else None,
+            )
+            return {
+                "toc": compact,
+                "toc_tokens": estimate_tokens(compact),
+            }
+        if action == "route":
+            selected_book = str(args.get("book_id") or book_id or "")
+            if not selected_book:
+                return {"error": "route 需要 book_id"}
+            result = route(
+                str(args.get("question") or question),
+                selected_book,
+                backend=self.backend,
+                gateway=self.gateway,
+                config=self.config,
+                k=max(1, min(10, int(args.get("k") or 3))),
+            )
+            return result.to_dict()
+        if action == "search":
+            query = str(args.get("query") or question)
+            selected_book = str(args.get("book_id") or book_id or "")
+            node_ids = [
+                str(value)
+                for value in args.get("node_ids") or []
+                if isinstance(value, str)
+            ]
+            top_k = max(1, min(20, int(args.get("top_k") or 5)))
+            scopes: Sequence[Optional[str]] = node_ids or [None]
+            results = []
+            for scope in scopes:
+                results.append(
+                    search(
+                        self.db,
+                        query,
+                        top_k=top_k,
+                        mode="hybrid",
+                        book_ids=[selected_book] if selected_book else None,
+                        scope_node_id=scope,
+                        max_chars=50000,
+                        gateway=self.gateway,
+                        backend=self.backend,
+                    )
+                )
+            merged: List[Dict[str, Any]] = []
+            seen = set()
+            for offset in range(top_k):
+                for result in results:
+                    hits = result.get("hits") or []
+                    if offset >= len(hits):
+                        continue
+                    hit = hits[offset]
+                    chunk_id = hit["chunk"]["chunk_id"]
+                    if chunk_id in seen:
+                        continue
+                    seen.add(chunk_id)
+                    merged.append(hit)
+            self._record_hits(merged)
+            return {
+                "hits": [
+                    {
+                        "rank": index,
+                        "node_id": hit["location"]["node_id"],
+                        "breadcrumb": hit["location"]["breadcrumb"],
+                        "page_start": hit["chunk"]["page_start"],
+                        "page_end": hit["chunk"]["page_end"],
+                        "text": hit["chunk"]["text"],
+                    }
+                    for index, hit in enumerate(merged[:top_k], 1)
+                ],
+                "warnings": [
+                    warning
+                    for result in results
+                    for warning in result.get("warnings") or []
+                ],
+            }
+        if action == "read_section":
+            return self._read_section(args)
+        if action == "finish":
+            return {"error": "finish 必须由主循环处理"}
+        return {"error": "未知动作：%s" % action}
+
+    def _record_hits(self, hits: Sequence[Mapping[str, Any]]) -> None:
+        for hit in hits:
+            location = hit.get("location") or {}
+            chunk = hit.get("chunk") or {}
+            node_id = str(location.get("node_id") or "")
+            if not node_id:
+                continue
+            current = self.evidence.get(node_id)
+            text = str(chunk.get("text") or "")
+            if current is None:
+                self.evidence[node_id] = {
+                    "node_id": node_id,
+                    "page_start": chunk.get("page_start"),
+                    "page_end": chunk.get("page_end"),
+                    "text": text,
+                }
+            elif text not in str(current.get("text") or ""):
+                current["text"] = str(current.get("text") or "") + "\n" + text
+                starts = [
+                    value
+                    for value in (
+                        current.get("page_start"),
+                        chunk.get("page_start"),
+                    )
+                    if value is not None
+                ]
+                ends = [
+                    value
+                    for value in (
+                        current.get("page_end"),
+                        chunk.get("page_end"),
+                    )
+                    if value is not None
+                ]
+                current["page_start"] = min(starts) if starts else None
+                current["page_end"] = max(ends) if ends else None
+
+    def _read_section(self, args: Mapping[str, Any]) -> Dict[str, Any]:
+        node_id = str(args.get("node_id") or "")
+        if not node_id:
+            return {"error": "read_section 需要 node_id"}
+        page_start = args.get("page_start")
+        page_end = args.get("page_end")
+        key = (node_id, page_start, page_end)
+        if key in self.seen_reads:
+            return {
+                "duplicate": True,
+                "message": "该节点和页码范围已读，请使用已读证据表。",
+            }
+        node = self.backend.get_node(node_id)
+        if node is None:
+            return {"error": "节点不存在：%s" % node_id}
+        max_chars = max(
+            200,
+            min(20000, int(args.get("max_chars") or 12000)),
+        )
+        chunks = self.backend.get_section_chunks(node_id)
+        selected = []
+        for chunk in chunks:
+            start = int(chunk.get("page_start") or 0)
+            end = int(chunk.get("page_end") or start)
+            if page_start is not None and end < int(page_start):
+                continue
+            if page_end is not None and start > int(page_end):
+                continue
+            selected.append(chunk)
+        parts = []
+        remaining = max_chars
+        for chunk in selected:
+            piece = "[PDF 页 %s]\n%s" % (
+                chunk.get("page_start"),
+                chunk.get("text") or "",
+            )
+            if len(piece) > remaining:
+                piece = piece[:remaining]
+            if piece:
+                parts.append(piece)
+                remaining -= len(piece)
+            if remaining <= 0:
+                break
+        text = "\n\n".join(parts)
+        self.seen_reads.add(key)
+        evidence_text = str(self.evidence.get(node_id, {}).get("text") or "")
+        if text and text not in evidence_text:
+            self.evidence[node_id] = {
+                "node_id": node_id,
+                "page_start": page_start or node.get("page_start"),
+                "page_end": page_end or node.get("page_end"),
+                "text": evidence_text + ("\n" if evidence_text else "") + text,
+            }
+        return {
+            "node_id": node_id,
+            "breadcrumb": " > ".join(node.get("path") or []),
+            "page_start": page_start or node.get("page_start"),
+            "page_end": page_end or node.get("page_end"),
+            "text": text,
+            "truncated": remaining <= 0,
+        }
+
+    def _finish(
+        self,
+        args: Mapping[str, Any],
+        *,
+        forced: bool,
+        step: int,
+    ) -> Dict[str, Any]:
+        answer = str(args.get("answer") or "").strip()
+        answerable = bool(args.get("answerable", False))
+        citations = [
+            item
+            for item in args.get("citations") or []
+            if isinstance(item, dict)
+        ]
+        if not self.evidence:
+            answerable = False
+            answer = "没有检索到足以回答问题的正文证据。"
+            citations = []
+        verified = [
+            verify_citation(citation, backend=self.backend)
+            for citation in citations
+        ]
+        return {
+            "answer": answer
+            or "没有检索到足以回答问题的正文证据。",
+            "answerable": answerable,
+            "citations": verified,
+            "forced_finish": forced,
+            "finish_step": step,
+        }
+
+    def _forced_finish(self, step: int, reason: str) -> Dict[str, Any]:
+        citations = []
+        for evidence in list(self.evidence.values())[:3]:
+            text = str(evidence.get("text") or "").strip()
+            if not text:
+                continue
+            citations.append(
+                {
+                    "node_id": evidence["node_id"],
+                    "page_start": evidence.get("page_start"),
+                    "page_end": evidence.get("page_end"),
+                    "quote": text[:120],
+                }
+            )
+        answer = (
+            "未能在预算内完成可靠综合。已保留检索到的证据，"
+            "请根据引用人工核对。"
+        )
+        result = self._finish(
+            {
+                "answer": answer,
+                "answerable": bool(citations),
+                "citations": citations,
+            },
+            forced=True,
+            step=step,
+        )
+        result["finish_reason"] = reason
+        self._trace(
+            {
+                "type": "forced_finish",
+                "step": step,
+                "reason": reason,
+                "evidence_nodes": list(self.evidence),
+            }
+        )
+        return result
+
+
+def ask(
+    question: str,
+    *,
+    db: str,
+    backend: RetrievalBackend,
+    gateway: Any,
+    config: Config,
+    book_id: Optional[str] = None,
+    protocol: str = "auto",
+    trace_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Answer one question with the bounded retrieval agent."""
+    agent = RetrievalAgent(
+        db=db,
+        backend=backend,
+        gateway=gateway,
+        config=config,
+        protocol=protocol,
+        trace_dir=trace_dir,
+    )
+    return agent.ask(question, book_id=book_id)

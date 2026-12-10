@@ -480,6 +480,64 @@ class ModelGateway:
             self.note("%s 返回内容无法解析为 JSON" % purpose)
         return parsed
 
+    def chat_with_tools(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        *,
+        model: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Call an OpenAI-compatible model with native tool definitions."""
+        selected_model = model or self.config.llm_model
+        if not self.llm_available:
+            return None
+        started = time.monotonic()
+        payload = {
+            "model": selected_model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            "temperature": self.config.llm_temperature,
+        }
+        try:
+            data = self._post(self._chat_url(), payload)
+        except Exception as exc:
+            self._record_failure(
+                messages,
+                selected_model,
+                "检索 Agent 工具调用",
+                "llm",
+                None,
+                0,
+                "%s: %s" % (type(exc).__name__, exc),
+                time.monotonic() - started,
+            )
+            self.note("检索 Agent 工具调用失败: %s" % exc)
+            return None
+        choices = data.get("choices") or []
+        message = choices[0].get("message") if choices else None
+        if not isinstance(message, dict):
+            return None
+        usage = data.get("usage")
+        self._record_call(
+            messages,
+            selected_model,
+            "检索 Agent 工具调用",
+            "llm",
+            None,
+            0,
+            json.dumps(message, ensure_ascii=False),
+            usage,
+            parsed=True,
+            elapsed=time.monotonic() - started,
+        )
+        return {
+            "message": message,
+            "content": message.get("content"),
+            "tool_calls": message.get("tool_calls") or [],
+            "usage": usage or {},
+        }
+
     # ------------------------------------------------------------------ 页面分类
     def classify_page_text(
         self,
