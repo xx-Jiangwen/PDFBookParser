@@ -75,6 +75,8 @@ _ENV_MAP = {
     "PDFBP_STRONG_THRESHOLD": ("strong_threshold", _as_float),
     "PDFBP_WEAK_THRESHOLD": ("weak_threshold", _as_float),
     "PDFBP_MAX_LOOKAHEAD": ("max_lookahead", _as_int),
+    "PDFBP_MATCHER_MODE": ("matcher_mode", str),
+    "PDFBP_DP_WINDOW": ("dp_window", _as_int),
     "PDFBP_RENDER_DPI": ("render_dpi", _as_int),
     "PDFBP_MAX_PAGE_CHARS": ("max_page_chars", _as_int),
     "PDFBP_MAX_LLM_PAGES": ("max_llm_pages", _as_int),
@@ -153,6 +155,8 @@ class Config:
         strong_threshold: 强匹配融合相似度阈值。
         weak_threshold: 弱匹配融合相似度阈值。
         max_lookahead: 强匹配单次最多前向检查的正文标题数，0 表示不限制。
+        matcher_mode: 标题匹配模式，``greedy``（默认）或单调对齐 ``dp``。
+        dp_window: DP 带状对齐半宽，0 表示不限制。
         refine_levels: 是否允许用正文标题 level 对不可信 fallback 条目做受限修正。
         catalog_gap_fill: 是否把未匹配正文标题补入原目录相邻节点之间，默认开启。
         gap_fill_recurring_min: 正文章节标题重复达到该次数时视为栏目，不再补目。
@@ -219,6 +223,8 @@ class Config:
     strong_threshold: float = 0.68
     weak_threshold: float = 0.45
     max_lookahead: int = 0
+    matcher_mode: str = "greedy"
+    dp_window: int = 0
 
     refine_levels: bool = True
     catalog_gap_fill: bool = True
@@ -329,6 +335,10 @@ class Config:
         self.beta = self.beta / total
         if self.toc_continuity_gap < 0:
             self.toc_continuity_gap = 0
+        self.matcher_mode = (self.matcher_mode or "greedy").strip().lower()
+        if self.matcher_mode not in {"greedy", "dp"}:
+            raise ValueError("matcher_mode 必须是 greedy 或 dp")
+        self.dp_window = max(0, int(self.dp_window))
         self.gap_fill_recurring_min = max(1, int(self.gap_fill_recurring_min))
         self.mineru_backend = (
             self.mineru_backend or "auto"
