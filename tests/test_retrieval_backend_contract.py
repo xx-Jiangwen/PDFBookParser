@@ -1,5 +1,6 @@
 """Backend contract tests shared by SQLite now and ES later."""
 
+import os
 import tempfile
 import unittest
 import uuid
@@ -10,7 +11,6 @@ from pdfbookparser.config import Config
 from pdfbookparser.retrieval.backend import QueryInput, SqliteBackend
 from pdfbookparser.retrieval.es_backend import (
     ElasticsearchBackend,
-    ElasticsearchError,
     ElasticsearchTransport,
 )
 from pdfbookparser.retrieval.tokenizer import tokenize, tokenized_text
@@ -320,7 +320,7 @@ class SqliteBackendContractTest(BackendContract, unittest.TestCase):
 class ElasticsearchBackendContractTest(BackendContract, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        url = "http://127.0.0.1:9200"
+        url = os.environ.get("PDFBP_ES_URL", "http://127.0.0.1:9200")
         try:
             ElasticsearchTransport(url, timeout=2).request("GET", "/")
         except Exception as exc:
@@ -329,9 +329,9 @@ class ElasticsearchBackendContractTest(BackendContract, unittest.TestCase):
     def setUp(self):
         self.prefix = "pdfbp_test_" + uuid.uuid4().hex[:12]
         self.config = Config(
-            es_url="http://127.0.0.1:9200",
+            es_url=os.environ.get("PDFBP_ES_URL", "http://127.0.0.1:9200"),
             es_index_prefix=self.prefix,
-            es_analyzer="auto",
+            es_analyzer=os.environ.get("PDFBP_ES_ANALYZER", "auto"),
             es_timeout=5,
         )
         super().setUp()
