@@ -578,6 +578,80 @@ def _run_system(
     return result
 
 
+def _evaluate_answer_task(
+    task: Tuple[Mapping[str, Any], Mapping[str, Any], str],
+    *,
+    backend: RetrievalBackend,
+    gateway: Any,
+    config: Config,
+    db: str,
+    cache: PromptCache,
+    trace_dir: str,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    dataset, question, system = task
+    result = _run_system(
+        system,
+        question,
+        dataset=dataset,
+        backend=backend,
+        gateway=gateway,
+        config=config,
+        db=db,
+        cache=cache,
+        trace_dir=trace_dir,
+    )
+    judge, judge_record = cache.get_or_create(
+        model=config.llm_model,
+        messages=_judge_messages(
+            question,
+            result.get("answer") or "",
+        ),
+        purpose="P3c 答案判官",
+    )
+    judge_score = (
+        int(judge.get("score", 0))
+        if isinstance(judge, dict)
+        else 0
+    )
+    row = {
+        "book_id": dataset["book_id"],
+        "qid": question["qid"],
+        "system": system,
+        "evidence_hit": _evidence_hit(
+            result.get("citations") or [],
+            question,
+        ),
+        "citation_verified": sum(
+            citation.get("status") == "verified"
+            for citation in result.get("citations") or []
+        ),
+        "citation_partial": sum(
+            citation.get("status") == "partial"
+            for citation in result.get("citations") or []
+        ),
+        "citation_count": len(result.get("citations") or []),
+        "judge_score": max(0, min(2, judge_score)),
+        "answerable": bool(result.get("answerable")),
+        "steps": int(result.get("steps") or 0),
+        "tokens": int(result.get("tokens") or 0),
+        "llm_calls": int(result.get("llm_calls") or 0),
+        "elapsed_ms": int(result.get("elapsed_ms") or 0),
+        "trace_path": result.get("trace_path"),
+        "result": result,
+        "question": question,
+    }
+    records = [judge_record]
+    if result.get("cache_hit"):
+        records.append(
+            {
+                "purpose": "P3c %s 作答" % system,
+                "cache_hit": True,
+                "usage": {},
+            }
+        )
+    return row, records
+
+
 def evaluate_agent_systems(
     datasets: Sequence[Mapping[str, Any]],
     *,
@@ -590,12 +664,13 @@ def evaluate_agent_systems(
     output_dir: str,
     seed: int,
     bootstrap_iterations: int,
+    workers: int = 4,
 ) -> Dict[str, Any]:
     """Compare single RAG, routed RAG and the ReAct agent."""
     cache = PromptCache(cache_dir, gateway)
     call_logs = []
-    rows = []
     samples_by_book = {}
+    tasks = []
     for dataset in datasets:
         questions = [
             question
@@ -606,86 +681,28 @@ def evaluate_agent_systems(
         samples_by_book[dataset["book_id"]] = samples
         for question in samples:
             for system in ("S1", "S2", "S3"):
-                if system == "S3":
-                    calls_before = len(gateway.call_records)
-                    result = _run_system(
-                        system,
-                        question,
-                        dataset=dataset,
-                        backend=backend,
-                        gateway=gateway,
-                        config=config,
-                        db=db,
-                        cache=cache,
-                        trace_dir=os.path.join(output_dir, "traces"),
-                    )
-                    call_logs.extend(gateway.call_records[calls_before:])
-                else:
-                    calls_before = len(gateway.call_records)
-                    result = _run_system(
-                        system,
-                        question,
-                        dataset=dataset,
-                        backend=backend,
-                        gateway=gateway,
-                        config=config,
-                        db=db,
-                        cache=cache,
-                        trace_dir=os.path.join(output_dir, "traces"),
-                    )
-                    new_calls = gateway.call_records[calls_before:]
-                    call_logs.extend(new_calls)
-                    if result.get("cache_hit"):
-                        call_logs.append(
-                            {
-                                "purpose": "P3c %s 作答" % system,
-                                "cache_hit": True,
-                                "usage": {},
-                            }
-                        )
-                judge, judge_record = cache.get_or_create(
-                    model=config.llm_model,
-                    messages=_judge_messages(
-                        question,
-                        result.get("answer") or "",
-                    ),
-                    purpose="P3c 答案判官",
-                )
-                judge_score = (
-                    int(judge.get("score", 0))
-                    if isinstance(judge, dict)
-                    else 0
-                )
-                call_logs.append(judge_record)
-                rows.append(
-                    {
-                        "book_id": dataset["book_id"],
-                        "qid": question["qid"],
-                        "system": system,
-                        "evidence_hit": _evidence_hit(
-                            result.get("citations") or [],
-                            question,
-                        ),
-                        "citation_verified": sum(
-                            citation.get("status") == "verified"
-                            for citation in result.get("citations") or []
-                        ),
-                        "citation_partial": sum(
-                            citation.get("status") == "partial"
-                            for citation in result.get("citations") or []
-                        ),
-                        "citation_count": len(result.get("citations") or []),
-                        "judge_score": max(0, min(2, judge_score)),
-                        "answerable": bool(result.get("answerable")),
-                        "steps": int(result.get("steps") or 0),
-                        "tokens": int(result.get("tokens") or 0),
-                        "llm_calls": int(result.get("llm_calls") or 0),
-                        "elapsed_ms": int(result.get("elapsed_ms") or 0),
-                        "trace_path": result.get("trace_path"),
-                        "result": result,
-                        "question": question,
-                    }
-                )
+                tasks.append((dataset, question, system))
+    task_function = lambda task: _evaluate_answer_task(
+        task,
+        backend=backend,
+        gateway=gateway,
+        config=config,
+        db=db,
+        cache=cache,
+        trace_dir=os.path.join(output_dir, "traces"),
+    )
+    if workers > 1 and len(tasks) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            evaluated = list(executor.map(task_function, tasks))
+    else:
+        evaluated = [task_function(task) for task in tasks]
+    rows = [row for row, _records in evaluated]
+    call_logs.extend(
+        record
+        for _row, records in evaluated
+        for record in records
+        if record.get("cache_hit")
+    )
     refusal = _refusal_evaluation(
         datasets,
         samples_by_book,
@@ -696,6 +713,7 @@ def evaluate_agent_systems(
         cache=cache,
         output_dir=output_dir,
         call_logs=call_logs,
+        workers=workers,
     )
     summary = _agent_summary(rows)
     significance = []
@@ -796,8 +814,9 @@ def _refusal_evaluation(
     cache: PromptCache,
     output_dir: str,
     call_logs: List[Dict[str, Any]],
+    workers: int,
 ) -> Dict[str, Any]:
-    rows = []
+    tasks = []
     for dataset in datasets:
         others = [
             other for other in datasets
@@ -815,30 +834,34 @@ def _refusal_evaluation(
         )
         for question in foreign:
             for system in ("S1", "S2", "S3"):
-                calls_before = len(gateway.call_records)
-                result = _run_system(
-                    system,
-                    question,
-                    dataset=dataset,
-                    backend=backend,
-                    gateway=gateway,
-                    config=config,
-                    db=db,
-                    cache=cache,
-                    trace_dir=os.path.join(output_dir, "traces"),
-                )
-                call_logs.extend(gateway.call_records[calls_before:])
-                rows.append(
-                    {
-                        "book_id": dataset["book_id"],
-                        "system": system,
-                        "qid": question["qid"],
-                        "correct_refusal": not bool(
-                            result.get("answerable")
-                        ),
-                        "wrong_answer": bool(result.get("answerable")),
-                    }
-                )
+                tasks.append((dataset, question, system))
+
+    def run_task(task):
+        dataset, question, system = task
+        result = _run_system(
+            system,
+            question,
+            dataset=dataset,
+            backend=backend,
+            gateway=gateway,
+            config=config,
+            db=db,
+            cache=cache,
+            trace_dir=os.path.join(output_dir, "traces"),
+        )
+        return {
+            "book_id": dataset["book_id"],
+            "system": system,
+            "qid": question["qid"],
+            "correct_refusal": not bool(result.get("answerable")),
+            "wrong_answer": bool(result.get("answerable")),
+        }
+
+    if workers > 1 and len(tasks) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            rows = list(executor.map(run_task, tasks))
+    else:
+        rows = [run_task(task) for task in tasks]
     summary = {}
     for system in ("S1", "S2", "S3"):
         selected = [
@@ -1127,8 +1150,12 @@ def render_agent_report(report: Mapping[str, Any]) -> str:
                 cost["input_tokens"],
                 cost["output_tokens"],
             ),
-            "- Embedding 调用：%s；总耗时：%.1f 秒"
-            % (cost["embedding_calls"], cost["elapsed_seconds"]),
+            "- Embedding 调用：%s；Embedding token：%s；总耗时：%.1f 秒"
+            % (
+                cost["embedding_calls"],
+                cost["embedding_tokens"],
+                cost["elapsed_seconds"],
+            ),
             "",
             "## 典型失败",
             "",
@@ -1175,6 +1202,7 @@ def run_agent_evaluation(
     bootstrap_iterations: int,
     probe_tools: bool = True,
     route_workers: int = 4,
+    max_concurrency: int = 4,
 ) -> Dict[str, Any]:
     started = time.monotonic()
     out = Path(output_dir)
@@ -1198,6 +1226,11 @@ def run_agent_evaluation(
             "response": None,
         }
     )
+    if not gateway.llm_available and probe_tools:
+        raise RuntimeError(
+            "模型不可用或额度耗尽，无法运行目录路由与 Agent 评测；"
+            "成功的路由缓存会保留，恢复额度后重跑即可继续"
+        )
     route = evaluate_route_retrieval(
         datasets,
         backend=backend,
@@ -1217,20 +1250,30 @@ def run_agent_evaluation(
         output_dir=str(out),
         seed=seed,
         bootstrap_iterations=bootstrap_iterations,
+        workers=max_concurrency,
     )
-    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    usage = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "embedding_tokens": 0,
+    }
     for record in gateway.call_records:
         record_usage = record.get("usage") or {}
-        usage["prompt_tokens"] += int(
-            record_usage.get("prompt_tokens")
-            or record_usage.get("input_tokens")
-            or 0
-        )
-        usage["completion_tokens"] += int(
-            record_usage.get("completion_tokens")
-            or record_usage.get("output_tokens")
-            or 0
-        )
+        if record.get("channel") == "embedding":
+            usage["embedding_tokens"] += int(
+                record_usage.get("total_tokens") or 0
+            )
+        else:
+            usage["prompt_tokens"] += int(
+                record_usage.get("prompt_tokens")
+                or record_usage.get("input_tokens")
+                or 0
+            )
+            usage["completion_tokens"] += int(
+                record_usage.get("completion_tokens")
+                or record_usage.get("output_tokens")
+                or 0
+            )
     failures = []
     for row in agent["rows"]:
         if row["system"] != "S3" or row["evidence_hit"]:
@@ -1272,6 +1315,7 @@ def run_agent_evaluation(
             "embedding_calls": int(gateway.calls.get("embedding", 0)),
             "input_tokens": usage["prompt_tokens"],
             "output_tokens": usage["completion_tokens"],
+            "embedding_tokens": usage["embedding_tokens"],
             "elapsed_seconds": round(time.monotonic() - started, 3),
         },
     }
@@ -1337,6 +1381,7 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--seed", type=int, default=20261209)
     parser.add_argument("--bootstrap-iterations", type=int, default=2000)
     parser.add_argument("--route-workers", type=int, default=4)
+    parser.add_argument("--max-concurrency", type=int, default=4)
     parser.add_argument("--backend", choices=["es", "sqlite"], default="es")
     parser.add_argument("--db", default="output/index/library.db")
     parser.add_argument("--config")
@@ -1390,6 +1435,11 @@ def agent_eval_main(argv: Optional[Sequence[str]] = None) -> int:
                 1
                 if args.backend == "sqlite"
                 else max(1, args.route_workers)
+            ),
+            max_concurrency=(
+                1
+                if args.backend == "sqlite"
+                else max(1, args.max_concurrency)
             ),
         )
         print(

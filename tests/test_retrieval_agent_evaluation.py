@@ -7,6 +7,7 @@ from pdfbookparser.retrieval_agent_evaluation import (
     render_agent_report,
     stable_sample,
 )
+from pdfbookparser.retrieval_evaluation import PromptCache
 
 
 def _question(qid, chunk_id, status="auto"):
@@ -47,6 +48,20 @@ class AgentEvaluationProtocolTest(unittest.TestCase):
         self.assertGreater(forty["total"], 1500)
         self.assertGreater(twenty["total"], 1500)
         self.assertLess(twenty["total"], forty["total"])
+
+    def test_failed_p3c_shapes_are_not_cacheable(self):
+        self.assertFalse(
+            PromptCache._cacheable(
+                {"answer": "", "answerable": "yes", "citations": []},
+                "P3c S1 作答",
+            )
+        )
+        self.assertFalse(
+            PromptCache._cacheable(
+                {"score": 4},
+                "P3c 答案判官",
+            )
+        )
 
     def test_report_contains_required_sections(self):
         empty_metrics = {
@@ -122,6 +137,7 @@ class AgentEvaluationProtocolTest(unittest.TestCase):
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "embedding_calls": 0,
+                "embedding_tokens": 0,
                 "elapsed_seconds": 0,
             },
             "failures": [],

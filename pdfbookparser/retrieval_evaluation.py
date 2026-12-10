@@ -306,6 +306,18 @@ class PromptCache:
             return isinstance(results, list) and bool(results)
         if purpose == "检索评测失败判官":
             return isinstance(parsed.get("answers_question"), bool)
+        if purpose.startswith("P3c ") and purpose.endswith("作答"):
+            return (
+                isinstance(parsed.get("answer"), str)
+                and isinstance(parsed.get("answerable"), bool)
+                and isinstance(parsed.get("citations"), list)
+            )
+        if purpose == "P3c 答案判官":
+            try:
+                score = int(parsed.get("score"))
+            except (TypeError, ValueError):
+                return False
+            return 0 <= score <= 2
         return True
 
     def get_or_create(
