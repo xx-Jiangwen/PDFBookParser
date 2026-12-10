@@ -75,6 +75,18 @@ TOOLS: List[Dict[str, Any]] = [
                         "minimum": 1,
                         "maximum": 20,
                     },
+                    "mode": {
+                        "type": "string",
+                        "enum": [
+                            "bm25",
+                            "vector",
+                            "hybrid",
+                            "hybrid_hier",
+                            "hybrid_rerank",
+                            "route_hybrid",
+                            "route_only",
+                        ],
+                    },
                 },
                 "required": ["query"],
             },
@@ -277,10 +289,28 @@ class RetrievalAgent:
         self.llm_calls = 0
         self.trace_path: Optional[str] = None
         self._trace_handle = None
+        self.route_decision = "direct"
+        self.route_reason = ""
 
-    def ask(self, question: str, *, book_id: Optional[str] = None) -> Dict[str, Any]:
+    def ask(
+        self,
+        question: str,
+        *,
+        book_id: Optional[str] = None,
+        route_decision: str = "direct",
+        route_reason: str = "",
+    ) -> Dict[str, Any]:
         started = time.monotonic()
+        self.route_decision = route_decision
+        self.route_reason = route_reason
         self._open_trace()
+        self._trace(
+            {
+                "type": "route_decision",
+                "route_decision": route_decision,
+                "route_reason": route_reason,
+            }
+        )
         protocol = self.protocol
         force_reason = ""
         final: Optional[Dict[str, Any]] = None
@@ -408,6 +438,8 @@ class RetrievalAgent:
                     self.protocol == "auto" and protocol == "json"
                 ),
                 "compressions": self.compressions,
+                "route_decision": route_decision,
+                "route_reason": route_reason,
             }
         )
         if final["protocol_fallback"]:
@@ -760,6 +792,14 @@ class RetrievalAgent:
                 if isinstance(value, str)
             ]
             top_k = max(1, min(20, int(args.get("top_k") or 5)))
+            mode = str(
+                args.get("mode")
+                or getattr(
+                    self.config,
+                    "retrieval_default_mode",
+                    "hybrid",
+                )
+            )
             scopes: Sequence[Optional[str]] = node_ids or [None]
             results = []
             for scope in scopes:
@@ -768,7 +808,7 @@ class RetrievalAgent:
                         self.db,
                         query,
                         top_k=top_k,
-                        mode="hybrid",
+                        mode=mode,
                         book_ids=[selected_book] if selected_book else None,
                         scope_node_id=scope,
                         max_chars=50000,
@@ -1059,6 +1099,8 @@ def ask(
     book_id: Optional[str] = None,
     protocol: str = "auto",
     trace_dir: Optional[str] = None,
+    route_decision: str = "direct",
+    route_reason: str = "",
 ) -> Dict[str, Any]:
     """Answer one question with the bounded retrieval agent."""
     agent = RetrievalAgent(
@@ -1069,4 +1111,9 @@ def ask(
         protocol=protocol,
         trace_dir=trace_dir,
     )
-    return agent.ask(question, book_id=book_id)
+    return agent.ask(
+        question,
+        book_id=book_id,
+        route_decision=route_decision,
+        route_reason=route_reason,
+    )
