@@ -73,6 +73,7 @@ class TokenizerTest(unittest.TestCase):
         )
         self.assertEqual(args.retrieval_command, "ask")
         self.assertEqual(args.question, "问题")
+        self.assertEqual(args.trace_dir, "output/traces/agent")
 
 
 class ChunkerTest(unittest.TestCase):

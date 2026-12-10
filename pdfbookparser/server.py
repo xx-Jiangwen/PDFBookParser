@@ -1409,7 +1409,7 @@ class _Handler(BaseHTTPRequestHandler):
                 config=self.base_config,
                 book_id=book_id,
                 protocol=protocol,
-                trace_dir="output/eval/agent/traces",
+                trace_dir="output/traces/agent",
             )
             if selection.warning:
                 result.setdefault("warnings", []).insert(

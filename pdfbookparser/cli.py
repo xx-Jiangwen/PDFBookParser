@@ -196,7 +196,7 @@ def build_retrieval_parser() -> argparse.ArgumentParser:
     )
     ask_parser.add_argument(
         "--trace-dir",
-        default="output/eval/agent/traces",
+        default="output/traces/agent",
     )
     ask_parser.add_argument("--json", action="store_true")
 
