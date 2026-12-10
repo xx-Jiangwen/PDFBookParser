@@ -330,7 +330,7 @@ python3 -m pdfbookparser retrieval ask "牛顿第二定律的内容是什么" \
 可回答：是 · 步数 5 · 38607ms
 ```
 
-Agent 的每个观察按 `agent_observation_chars` 截断，已读证据表每步放回 system 上下文；同一节点和页码范围重复读取只返回提示。`agent_max_steps` 与 `agent_max_tokens` 到达上限时强制结束，只基于已读证据作答。没有证据时 `answerable=false`。引用由确定性代码检查正文子串、字二元组覆盖率和页码范围；未通过的引用保留但明确标为 `partial` 或 `unverified`。
+Agent 的每个观察按 `agent_observation_chars` 截断，已读证据表每步放回 system 上下文；同一节点和页码范围重复读取只返回提示。`agent_max_steps` 与 `agent_max_tokens` 到达上限时会额外发起一次只允许 `finish` 的模型调用，并要求模型只基于已读证据作答；调用失败则 `answerable=false`。非评测 CLI 和 `/api/ask` 的 trace 默认写入 `output/traces/agent/`。没有证据时拒答。引用由确定性代码检查正文子串、字二元组覆盖率和页码范围；未通过的引用保留但明确标为 `partial` 或 `unverified`。
 
 MCP stdio 服务：
 
