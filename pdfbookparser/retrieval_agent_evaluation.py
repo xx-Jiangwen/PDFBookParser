@@ -637,6 +637,9 @@ def _evaluate_answer_task(
         "citation_count": len(result.get("citations") or []),
         "judge_score": max(0, min(2, judge_score)),
         "answerable": bool(result.get("answerable")),
+        "forced_finish": bool(result.get("forced_finish")),
+        "finish_reason": result.get("finish_reason"),
+        "protocol_fallback": bool(result.get("protocol_fallback")),
         "steps": int(result.get("steps") or 0),
         "tokens": int(result.get("tokens") or 0),
         "llm_calls": int(result.get("llm_calls") or 0),
@@ -778,6 +781,12 @@ def _agent_summary(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
                 ),
                 "average_steps": _mean(
                     row["steps"] for row in selected
+                ),
+                "forced_finish_rate": _mean(
+                    row.get("forced_finish") for row in selected
+                ),
+                "protocol_fallback_rate": _mean(
+                    row.get("protocol_fallback") for row in selected
                 ),
                 "input_tokens": sum(
                     row["tokens"] for row in selected
@@ -1138,15 +1147,15 @@ def render_agent_report(report: Mapping[str, Any]) -> str:
         [
             "## P3c-3 三系统对比",
             "",
-            "| 系统 | 书 | 题数 | 证据命中 | verified | partial | 答案分 | 平均步数 | P50 | P95 |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| 系统 | 书 | 题数 | 证据命中 | verified | partial | 答案分 | 平均步数 | 强制结束 | P50 | P95 |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for system in ("S1", "S2", "S3"):
         for book_id in sorted(summary.get(system, {})):
             row = summary[system][book_id]
             lines.append(
-                "| %s | %s | %d | %.4f | %.4f | %.4f | %.4f | %.2f | %.1f | %.1f |"
+                "| %s | %s | %d | %.4f | %.4f | %.4f | %.4f | %.2f | %.4f | %.1f | %.1f |"
                 % (
                     system,
                     book_id,
@@ -1156,10 +1165,18 @@ def render_agent_report(report: Mapping[str, Any]) -> str:
                     row["partial_rate"],
                     row["answer_score"],
                     row["average_steps"],
+                    row["forced_finish_rate"],
                     row["p50_ms"],
                     row["p95_ms"],
                 )
             )
+    s3_fallback = summary.get("S3", {}).get(
+        "combined",
+        {},
+    ).get("protocol_fallback_rate", 0.0)
+    lines.append(
+        "\nS3 原生 tools 转 JSON 动作的回退率：%.4f。" % s3_fallback
+    )
     lines.extend(["", "## 配对 bootstrap（S3 对 S1）", ""])
     lines.extend(_significance_table(agent["significance"]))
     lines.extend(

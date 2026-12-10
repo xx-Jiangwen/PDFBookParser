@@ -131,6 +131,7 @@ class AgentEvaluationProtocolTest(unittest.TestCase):
                             "partial_rate": 0,
                             "answer_score": 0,
                             "average_steps": 1,
+                            "forced_finish_rate": 0,
                             "p50_ms": 1,
                             "p95_ms": 1,
                         }
