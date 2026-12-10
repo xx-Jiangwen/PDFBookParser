@@ -37,7 +37,7 @@
   "beta": 0.4,
   "strong_threshold": 0.68,
   "weak_threshold": 0.45,
-  "max_lookahead": 0,
+  "max_lookahead": 20,
   "matcher_mode": "greedy",
   "dp_window": 0,
   "page_number_base": 1,

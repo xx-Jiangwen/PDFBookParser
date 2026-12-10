@@ -222,7 +222,7 @@ class Config:
     beta: float = 0.4
     strong_threshold: float = 0.68
     weak_threshold: float = 0.45
-    max_lookahead: int = 0
+    max_lookahead: int = 20
     matcher_mode: str = "greedy"
     dp_window: int = 0
 
