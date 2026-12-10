@@ -14,7 +14,9 @@ from ..config import Config
 from ..similarity import normalize_title
 from .backend import RetrievalBackend
 
-PROMPT_VERSION = "p3c-router-v1"
+PROMPT_VERSION = "p3c-router-v2"
+LEGACY_PROMPT_VERSION = "p3c-router-v1"
+ROUTER_MAX_K = 5
 
 
 @dataclass
@@ -198,6 +200,28 @@ class RouterCache:
         )
 
 
+def cached_route_parsed(
+    cache: RouterCache,
+    *,
+    model: str,
+    question: str,
+    compact: str,
+) -> Optional[Dict[str, Any]]:
+    """Read the canonical k5 entry or the legacy v1:k5 entry."""
+    fingerprint = toc_fingerprint(compact)
+    parsed = cache.get(cache.key(model, question, fingerprint))
+    if parsed is not None:
+        return parsed
+    legacy_key = cache.key(
+        model,
+        question,
+        fingerprint,
+        prompt_version="%s:k%d"
+        % (LEGACY_PROMPT_VERSION, ROUTER_MAX_K),
+    )
+    return cache.get(legacy_key)
+
+
 def _constrain_nodes(
     parsed: Any,
     *,
@@ -256,26 +280,30 @@ def _cached_call(
     model: str,
     question: str,
     compact: str,
-    k: int,
     cache: RouterCache,
 ) -> Any:
-    prompt_version = "%s:k%d" % (PROMPT_VERSION, max(1, int(k)))
-    key = cache.key(
-        model,
-        question,
-        toc_fingerprint(compact),
-        prompt_version=prompt_version,
+    parsed = cached_route_parsed(
+        cache,
+        model=model,
+        question=question,
+        compact=compact,
     )
-    parsed = cache.get(key)
     if parsed is not None:
         return parsed
     parsed = gateway._chat_json(
-        _prompt(question, compact, k),
+        _prompt(question, compact, ROUTER_MAX_K),
         model,
         "目录路由",
     )
     if isinstance(parsed, dict):
-        cache.put(key, parsed)
+        cache.put(
+            cache.key(
+                model,
+                question,
+                toc_fingerprint(compact),
+            ),
+            parsed,
+        )
     return parsed
 
 
@@ -291,6 +319,7 @@ def route(
     """Route a question to legal TOC nodes with two-stage long-TOC support."""
     nodes = backend.get_all_nodes([book_id])
     compact = compact_toc(backend, book_id)
+    requested_k = max(1, min(ROUTER_MAX_K, int(k)))
     result = RouteResult(
         toc_chars=len(compact),
         toc_tokens=estimate_tokens(compact),
@@ -306,7 +335,6 @@ def route(
             model=model,
             question=question,
             compact=compact,
-            k=k,
             cache=cache,
         )
         if not isinstance(first, dict):
@@ -315,7 +343,7 @@ def route(
         selected, invalid, corrected = _constrain_nodes(
             first,
             nodes=nodes,
-            k=k,
+            k=ROUTER_MAX_K,
         )
         result.invalid_ids.extend(invalid)
         result.corrected_ids.extend(corrected)
@@ -326,7 +354,7 @@ def route(
             )
         except (TypeError, ValueError):
             result.confidence = 0.0
-        result.nodes = selected
+        result.nodes = selected[:requested_k]
         if not result.nodes:
             result.warnings.append("路由结果全部非法，已回退全书检索")
         return result
@@ -347,7 +375,6 @@ def route(
         model=model,
         question=question,
         compact=initial,
-        k=k,
         cache=cache,
     )
     if not isinstance(first, dict):
@@ -356,7 +383,7 @@ def route(
     branch_nodes, invalid, corrected = _constrain_nodes(
         first,
         nodes=nodes,
-        k=k,
+        k=ROUTER_MAX_K,
     )
     result.invalid_ids.extend(invalid)
     result.corrected_ids.extend(corrected)
@@ -382,11 +409,10 @@ def route(
         model=model,
         question=question,
         compact=second_text,
-        k=k,
         cache=cache,
     )
     if not isinstance(second, dict):
-        result.nodes = branch_nodes
+        result.nodes = branch_nodes[:requested_k]
         try:
             result.confidence = max(
                 0.0,
@@ -401,7 +427,7 @@ def route(
     selected, invalid, corrected = _constrain_nodes(
         second,
         nodes=allowed_nodes,
-        k=k,
+        k=ROUTER_MAX_K,
     )
     result.invalid_ids.extend(invalid)
     result.corrected_ids.extend(corrected)
@@ -412,9 +438,9 @@ def route(
         )
     except (TypeError, ValueError):
         result.confidence = 0.0
-    result.nodes = selected
+    result.nodes = selected[:requested_k]
     if not result.nodes:
-        result.nodes = branch_nodes
+        result.nodes = branch_nodes[:requested_k]
         try:
             result.confidence = max(
                 0.0,

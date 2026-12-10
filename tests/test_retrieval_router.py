@@ -7,7 +7,12 @@ from pathlib import Path
 
 from pdfbookparser.config import Config
 from pdfbookparser.retrieval.indexer import index_document
-from pdfbookparser.retrieval.router import compact_toc, route
+from pdfbookparser.retrieval.router import (
+    RouterCache,
+    compact_toc,
+    route,
+    toc_fingerprint,
+)
 from pdfbookparser.retrieval.search import search
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "retrieval" / "synthetic.json"
@@ -183,6 +188,78 @@ class RouterTest(unittest.TestCase):
             )
             self.assertEqual(result.nodes, [])
             self.assertEqual(result.invalid_ids, ["小结"])
+
+    def test_router_uses_one_k5_cache_and_prefixes_smaller_k(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Config(router_cache_dir=temporary)
+            gateway = FakeRouterGateway(
+                [
+                    {
+                        "nodes": [
+                            {"node_id": "book:1", "reason": "一"},
+                            {"node_id": "book:2", "reason": "二"},
+                        ],
+                        "confidence": 0.9,
+                    }
+                ],
+                config,
+            )
+            three = route(
+                "问题",
+                "book",
+                backend=FakeTocBackend(),
+                gateway=gateway,
+                config=config,
+                k=3,
+            )
+            one = route(
+                "问题",
+                "book",
+                backend=FakeTocBackend(),
+                gateway=gateway,
+                config=config,
+                k=1,
+            )
+            self.assertEqual(len(gateway.prompts), 1)
+            self.assertEqual(
+                [item["node_id"] for item in one.nodes],
+                [item["node_id"] for item in three.nodes[:1]],
+            )
+            self.assertIn(
+                "最多选择 5 个节点",
+                gateway.prompts[0][0]["content"],
+            )
+
+    def test_legacy_k5_router_cache_remains_readable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Config(router_cache_dir=temporary)
+            backend = FakeTocBackend()
+            compact = compact_toc(backend, "book")
+            cache = RouterCache(temporary)
+            key = cache.key(
+                config.llm_model,
+                "问题",
+                toc_fingerprint(compact),
+                prompt_version="p3c-router-v1:k5",
+            )
+            cache.put(
+                key,
+                {
+                    "nodes": [{"node_id": "book:1", "reason": "旧缓存"}],
+                    "confidence": 0.8,
+                },
+            )
+            gateway = FakeRouterGateway([], config)
+            result = route(
+                "问题",
+                "book",
+                backend=backend,
+                gateway=gateway,
+                config=config,
+                k=3,
+            )
+            self.assertEqual(result.nodes[0]["node_id"], "book:1")
+            self.assertEqual(gateway.prompts, [])
 
     def test_second_stage_failure_falls_back_to_first_branch(self):
         with tempfile.TemporaryDirectory() as temporary:
