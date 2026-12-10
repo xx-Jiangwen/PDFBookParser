@@ -37,6 +37,18 @@
     }
   }
 
+  function selectRetrievalTab(name) {
+    const ask = name === "ask";
+    $("#searchTab").classList.toggle("is-active", !ask);
+    $("#askTab").classList.toggle("is-active", ask);
+    $("#searchTab").setAttribute("aria-selected", String(!ask));
+    $("#askTab").setAttribute("aria-selected", String(ask));
+    $("#searchForm").hidden = ask;
+    $("#askForm").hidden = !ask;
+    $("#status").textContent = ask ? "输入问题后由检索 Agent 作答。" : "输入查询后开始检索。";
+    $("#results").replaceChildren();
+  }
+
   function nodeButton(title, nodeId) {
     const button = el("button", "node-link", title);
     button.type = "button";
@@ -186,7 +198,79 @@
     }
   }
 
+  async function runAsk(event) {
+    event.preventDefault();
+    const question = $("#askInput").value.trim();
+    if (!question) return;
+    const status = $("#status");
+    const results = $("#results");
+    status.textContent = "检索 Agent 正在查看目录并阅读证据…";
+    results.replaceChildren();
+    try {
+      const response = await fetch("/api/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          question,
+          book_id: state.activeBook || null,
+          protocol: $("#protocolSelect").value,
+        }),
+        cache: "no-store",
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "问答失败");
+      status.textContent =
+        (data.answerable ? "有证据" : "拒答") + " · " +
+        (data.steps || 0) + " 步 · " + (data.elapsed_ms || 0) + " ms";
+      (data.warnings || []).forEach((warning) => append(results, "p", "warning", warning));
+      const article = append(results, "article", "hit");
+      append(article, "p", "answer", data.answer || "没有答案。");
+      (data.citations || []).forEach((citation, index) => {
+        const box = append(
+          article,
+          "div",
+          "citation " + (citation.status || "unverified")
+        );
+        const page = citation.page_start == null ? "—" : citation.page_start;
+        const link = append(
+          box,
+          "a",
+          "",
+          "[" + (index + 1) + "] " + citation.node_id + " · PDF 页 " + page
+        );
+        link.href = "index.html#pdf-page=" + encodeURIComponent(page);
+        append(box, "p", "", citation.quote || "");
+        append(
+          box,
+          "small",
+          "muted",
+          "校验：" + (citation.status || "unverified") +
+            " · 页码在节点内：" + (citation.page_in_node ? "是" : "否") +
+            " · " + (citation.reason || "")
+        );
+      });
+      const details = append(article, "details", "step-box");
+      append(details, "summary", "", "查看步骤");
+      const list = append(details, "ol", "");
+      (data.steps_detail || []).forEach((step) => {
+        append(
+          list,
+          "li",
+          "",
+          "动作 " + (step.action || "finish") +
+            " · " + (step.elapsed_ms || 0) + " ms · " +
+            (step.observation || "")
+        );
+      });
+    } catch (error) {
+      status.textContent = error.message;
+    }
+  }
+
   $("#searchForm").addEventListener("submit", runSearch);
+  $("#askForm").addEventListener("submit", runAsk);
+  $("#searchTab").addEventListener("click", () => selectRetrievalTab("search"));
+  $("#askTab").addEventListener("click", () => selectRetrievalTab("ask"));
   $("#bookSelect").addEventListener("change", async (event) => {
     state.activeBook = event.target.value;
     state.scope = "";

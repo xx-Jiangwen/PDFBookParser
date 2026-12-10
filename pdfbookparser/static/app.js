@@ -875,6 +875,18 @@
     }
 
     renderBackendStatus();
+    window.setTimeout(focusPageFromHash, 0);
+  }
+
+  function focusPageFromHash() {
+    if (!state.model) return;
+    const match = /^#pdf-page=(\d+)$/.exec(window.location.hash || "");
+    if (!match) return;
+    const page = Math.max(0, Number(match[1]) - 1);
+    const node = nodeForPage(page);
+    const compareButton = document.querySelector('[data-workspace="compare"]');
+    if (compareButton) compareButton.click();
+    if (node) focusCompare(node.id);
   }
 
   function renderDocMeta(meta) {

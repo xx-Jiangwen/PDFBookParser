@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
+from unittest.mock import patch
 
 from pdfbookparser.config import Config
 from pdfbookparser.retrieval.indexer import index_document
@@ -96,6 +97,29 @@ class RetrievalHttpTest(unittest.TestCase):
         with urlopen(self.base_url + "/search.html", timeout=3) as response:
             html = response.read().decode("utf-8")
         self.assertIn("结构检索", html)
+
+    def test_ask_api_returns_verified_answer_shape(self):
+        payload = json.dumps(
+            {"question": "牛顿第二定律是什么", "book_id": "synthetic"}
+        ).encode("utf-8")
+        fake = {
+            "answer": "答案",
+            "answerable": True,
+            "citations": [{"status": "verified"}],
+            "steps": 2,
+            "steps_detail": [],
+        }
+        with patch("pdfbookparser.retrieval.agent.ask", return_value=fake):
+            request = Request(
+                self.base_url + "/api/ask",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(request, timeout=3) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["citations"][0]["status"], "verified")
 
 
 class MissingRetrievalDatabaseTest(unittest.TestCase):

@@ -1150,8 +1150,15 @@ class _Handler(BaseHTTPRequestHandler):
             top_k = int(params.get("top_k") or 5)
             if top_k < 1 or top_k > 50:
                 raise ValueError("top_k 必须在 1–50 之间")
-            mode = params.get("mode") or "hybrid_hier"
-            if mode not in {"bm25", "vector", "hybrid", "hybrid_hier"}:
+            mode = params.get("mode") or "hybrid"
+            if mode not in {
+                "bm25",
+                "vector",
+                "hybrid",
+                "hybrid_hier",
+                "route_hybrid",
+                "route_only",
+            }:
                 raise ValueError("mode 参数非法")
             expand = params.get("expand") or "chunk"
             if expand not in {"chunk", "section"}:
@@ -1317,6 +1324,9 @@ class _Handler(BaseHTTPRequestHandler):
     # ----------------------------------------------------------------- POST
     def do_POST(self) -> None:  # noqa: N802
         path = unquote(urlparse(self.path).path)
+        if path == "/api/ask":
+            self._serve_ask()
+            return
         if path != "/api/parse":
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Not found"})
             return
@@ -1357,6 +1367,65 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
         except Exception as exc:  # pragma: no cover - 本地服务兜底
             self._send_error(exc)
+
+    def _serve_ask(self) -> None:
+        db = self._index_database()
+        if db is None:
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 1024 * 1024:
+                raise ValueError("问答请求必须是小体积 JSON")
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("请求 JSON 顶层必须是对象")
+            question = str(payload.get("question") or "").strip()
+            if not question:
+                raise ValueError("参数 question 不能为空")
+            book_id = str(payload.get("book_id") or "").strip() or None
+            protocol = str(
+                payload.get("protocol") or self.base_config.agent_protocol
+            )
+            selection = select_backend(
+                getattr(self.server, "retrieval_backend", "es"),
+                db,
+                config=self.base_config,
+                explicit=getattr(
+                    self.server,
+                    "retrieval_backend_explicit",
+                    False,
+                ),
+                create=False,
+            )
+            from .llm import ModelGateway
+            from .retrieval.agent import ask
+
+            gateway = ModelGateway(self.base_config)
+            result = ask(
+                question,
+                db=db,
+                backend=selection.backend,
+                gateway=gateway,
+                config=self.base_config,
+                book_id=book_id,
+                protocol=protocol,
+                trace_dir="output/eval/agent/traces",
+            )
+            if selection.warning:
+                result.setdefault("warnings", []).insert(
+                    0,
+                    selection.warning,
+                )
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": str(exc)},
+            )
+            return
+        finally:
+            if "selection" in locals() and hasattr(selection.backend, "close"):
+                selection.backend.close()
+        self._send_json(HTTPStatus.OK, {"ok": True, **result})
 
     # ------------------------------------------------------------- helpers
     def _serve_job(self, job_id: str) -> None:

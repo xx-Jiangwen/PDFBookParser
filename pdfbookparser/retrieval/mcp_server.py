@@ -58,7 +58,14 @@ TOOLS = [
             "top_k": {"type": "integer", "minimum": 1, "maximum": 50},
             "mode": {
                 "type": "string",
-                "enum": ["bm25", "vector", "hybrid", "hybrid_hier"],
+                "enum": [
+                    "bm25",
+                    "vector",
+                    "hybrid",
+                    "hybrid_hier",
+                    "route_hybrid",
+                    "route_only",
+                ],
             },
             "expand": {"type": "string", "enum": ["chunk", "section"]},
         },
@@ -73,6 +80,16 @@ TOOLS = [
             "max_chars": {"type": "integer", "minimum": 1},
         },
         ["node_id"],
+    ),
+    _tool(
+        "route_toc",
+        "何时用：不确定应该查看哪些章节时，让目录路由器从紧凑目录中选出候选 node_id；调用方仍需自行检索和阅读。",
+        {
+            "question": {"type": "string", "minLength": 1},
+            "book_id": {"type": "string"},
+            "k": {"type": "integer", "minimum": 1, "maximum": 10},
+        },
+        ["question", "book_id"],
     ),
 ]
 
@@ -141,7 +158,7 @@ def _call_tool(
                 db,
                 query,
                 top_k=top_k,
-                mode=str(arguments.get("mode") or "hybrid_hier"),
+                mode=str(arguments.get("mode") or "hybrid"),
                 book_ids=[book_id] if book_id else None,
                 scope_node_id=arguments.get("scope_node_id"),
                 expand=str(arguments.get("expand") or "chunk"),
@@ -153,6 +170,23 @@ def _call_tool(
             if backend_warning:
                 result.setdefault("warnings", []).insert(0, backend_warning)
             return _tool_result(result)
+        if name == "route_toc":
+            if gateway is None:
+                raise ValueError("目录路由需要可用的模型网关")
+            from .router import route
+
+            result = route(
+                _require_string(arguments, "question"),
+                _require_string(arguments, "book_id"),
+                backend=backend,
+                gateway=gateway,
+                config=gateway.config,
+                k=max(1, min(10, int(arguments.get("k") or 3))),
+            )
+            payload = result.to_dict()
+            if backend_warning:
+                payload.setdefault("warnings", []).insert(0, backend_warning)
+            return _tool_result(payload)
         if name == "read_section":
             result = read_section(
                     db,

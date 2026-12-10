@@ -10,6 +10,7 @@ from pathlib import Path
 
 from pdfbookparser.config import Config
 from pdfbookparser.retrieval.chunker import chunk_node_content
+from pdfbookparser.retrieval.backend import SqliteBackend
 from pdfbookparser.retrieval.indexer import index_document
 from pdfbookparser.retrieval.mcp_server import handle_message
 from pdfbookparser.retrieval.search import (
@@ -199,6 +200,13 @@ class IndexAndSearchTest(unittest.TestCase):
             gateway=query_gateway,
             options=SearchOptions(section_weight=1.0),
         )
+        alias = search(
+            self.db,
+            "牛顿第二定律",
+            mode="hybrid_hier",
+            top_k=5,
+            gateway=query_gateway,
+        )
         self.assertIn("bm25", hybrid["hits"][0]["match"]["ranks"])
         self.assertNotEqual(
             bm25["hits"][0]["chunk"]["chunk_id"],
@@ -225,6 +233,9 @@ class IndexAndSearchTest(unittest.TestCase):
             )
         )
         self.assertTrue(bm25["hits"])
+        self.assertEqual(hybrid["mode_resolved"], "hybrid")
+        self.assertEqual(alias["mode_resolved"], "hybrid")
+        self.assertTrue(bm25["hits"][0]["hierarchy"])
 
     def test_section_weight_zero_matches_hybrid(self):
         gateway = FakeEmbeddingGateway()
@@ -470,7 +481,7 @@ class MCPServerTest(unittest.TestCase):
         )["result"]["tools"]
         self.assertEqual(
             {tool["name"] for tool in tools},
-            {"list_books", "get_toc", "search", "read_section"},
+            {"list_books", "get_toc", "search", "read_section", "route_toc"},
         )
         listing = handle_message(
             {
@@ -513,6 +524,50 @@ class MCPServerTest(unittest.TestCase):
             db=self.db,
         )
         self.assertIn("牛顿", section["result"]["structuredContent"]["text"])
+
+    def test_route_toc_tool(self):
+        class RouterGateway:
+            def __init__(self, cache_dir):
+                self.config = Config(
+                    llm_model="fake",
+                    router_cache_dir=cache_dir,
+                )
+
+            def _chat_json(self, messages, model, purpose, **kwargs):
+                return {
+                    "nodes": [
+                        {
+                            "node_id": "synthetic:2",
+                            "reason": "牛顿定律",
+                        }
+                    ],
+                    "confidence": 0.9,
+                }
+
+        with tempfile.TemporaryDirectory() as cache_dir:
+            backend = SqliteBackend(self.db, create=False)
+            try:
+                response = handle_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 9,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "route_toc",
+                            "arguments": {
+                                "question": "牛顿定律",
+                                "book_id": "synthetic",
+                            },
+                        },
+                    },
+                    db=self.db,
+                    gateway=RouterGateway(cache_dir),
+                    backend=backend,
+                )
+            finally:
+                backend.close()
+            payload = response["result"]["structuredContent"]
+            self.assertEqual(payload["nodes"][0]["node_id"], "synthetic:2")
 
     def test_parameter_error_unknown_tool_and_unknown_method(self):
         error = handle_message(

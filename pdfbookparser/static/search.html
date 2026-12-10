@@ -18,6 +18,10 @@
   </header>
 
   <main>
+    <div class="retrieval-tabs" role="tablist" aria-label="检索方式">
+      <button id="searchTab" class="retrieval-tab is-active" type="button" role="tab" aria-selected="true">检索</button>
+      <button id="askTab" class="retrieval-tab" type="button" role="tab" aria-selected="false">问答</button>
+    </div>
     <form id="searchForm" class="search-panel">
       <label class="query-field">查询
         <input id="queryInput" type="search" autocomplete="off" placeholder="例如：加速度的方向">
@@ -27,8 +31,10 @@
       </label>
       <label>模式
         <select id="modeSelect">
-          <option value="hybrid_hier">层级混合</option>
-          <option value="hybrid">混合</option>
+          <option value="hybrid">混合（默认）</option>
+          <option value="hybrid_hier">混合（兼容别名）</option>
+          <option value="route_hybrid">目录路由 + 混合</option>
+          <option value="route_only">仅路由子树</option>
           <option value="bm25">BM25</option>
           <option value="vector">向量</option>
         </select>
@@ -47,6 +53,19 @@
         </select>
       </label>
       <button id="searchButton" type="submit">检索</button>
+    </form>
+    <form id="askForm" class="search-panel" hidden>
+      <label class="query-field">问题
+        <textarea id="askInput" rows="3" placeholder="例如：牛顿第二定律说明了什么？"></textarea>
+      </label>
+      <label>协议
+        <select id="protocolSelect">
+          <option value="auto">自动</option>
+          <option value="tools">原生 tools</option>
+          <option value="json">JSON 动作</option>
+        </select>
+      </label>
+      <button id="askButton" type="submit">回答</button>
     </form>
 
     <div class="search-layout">

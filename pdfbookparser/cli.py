@@ -159,8 +159,15 @@ def build_retrieval_parser() -> argparse.ArgumentParser:
     search_parser.add_argument("--top-k", type=int, default=5)
     search_parser.add_argument(
         "--mode",
-        choices=["bm25", "vector", "hybrid", "hybrid_hier"],
-        default="hybrid_hier",
+        choices=[
+            "bm25",
+            "vector",
+            "hybrid",
+            "hybrid_hier",
+            "route_hybrid",
+            "route_only",
+        ],
+        default="hybrid",
     )
     search_parser.add_argument("--book-id", action="append")
     search_parser.add_argument("--scope")
@@ -175,6 +182,23 @@ def build_retrieval_parser() -> argparse.ArgumentParser:
     search_parser.add_argument("--max-chars", type=int, default=6000)
     search_parser.add_argument("--max-per-node", type=int, default=2)
     search_parser.add_argument("--json", action="store_true")
+
+    ask_parser = subparsers.add_parser("ask", help="使用带引用的检索 Agent 回答问题")
+    ask_parser.add_argument("question")
+    ask_parser.add_argument("--config")
+    ask_parser.add_argument("--db", default=DEFAULT_DB)
+    ask_parser.add_argument("--backend", choices=["sqlite", "es"])
+    ask_parser.add_argument("--book-id")
+    ask_parser.add_argument(
+        "--protocol",
+        choices=["auto", "tools", "json"],
+        default="auto",
+    )
+    ask_parser.add_argument(
+        "--trace-dir",
+        default="output/eval/agent/traces",
+    )
+    ask_parser.add_argument("--json", action="store_true")
 
     library_parser = subparsers.add_parser("library", help="列出已索引书籍")
     library_parser.add_argument("--db", default=DEFAULT_DB)
@@ -204,6 +228,7 @@ def build_retrieval_parser() -> argparse.ArgumentParser:
     for command_parser in (
         index_parser,
         search_parser,
+        ask_parser,
         library_parser,
         toc_parser,
         mcp_parser,
@@ -404,6 +429,58 @@ def _run_retrieval_command(arguments: list) -> int:
             else:
                 _print_search_human(result)
             return 0 if not result.get("error") else 1
+        if command == "ask":
+            config = _load_runtime_config(args)
+            from .llm import ModelGateway
+            from .retrieval.agent import ask
+
+            selection = _select_runtime_backend(args, config, create=False)
+            gateway = ModelGateway(config)
+            try:
+                result = ask(
+                    args.question,
+                    db=args.db,
+                    backend=selection.backend,
+                    gateway=gateway,
+                    config=config,
+                    book_id=args.book_id,
+                    protocol=args.protocol,
+                    trace_dir=args.trace_dir,
+                )
+            finally:
+                if hasattr(selection.backend, "close"):
+                    selection.backend.close()
+            if selection.warning:
+                result.setdefault("warnings", []).insert(0, selection.warning)
+                print("提示：%s" % selection.warning, file=sys.stderr)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print("答案：%s" % result.get("answer"))
+                print(
+                    "可回答：%s · 步数 %s · %sms"
+                    % (
+                        "是" if result.get("answerable") else "否",
+                        result.get("steps"),
+                        result.get("elapsed_ms"),
+                    )
+                )
+                for index, citation in enumerate(
+                    result.get("citations") or [],
+                    1,
+                ):
+                    print(
+                        "[%d] %s · PDF 页 %s-%s · %s"
+                        % (
+                            index,
+                            citation.get("node_id"),
+                            citation.get("page_start"),
+                            citation.get("page_end"),
+                            citation.get("status"),
+                        )
+                    )
+                    print("引用：%s" % citation.get("quote"))
+            return 0
         if command == "library":
             config = _load_runtime_config(args)
             selection = _select_runtime_backend(args, config, create=False)
@@ -504,6 +581,10 @@ def _run_retrieval_command(arguments: list) -> int:
 
 def main(argv: Optional[list] = None) -> int:
     arguments = list(argv) if argv is not None else list(sys.argv[1:])
+    if arguments[:2] == ["eval", "agent"]:
+        from .retrieval_agent_evaluation import agent_eval_main
+
+        return agent_eval_main(arguments[2:])
     if arguments[:1] == ["eval"]:
         from .evaluation import eval_main
 
@@ -519,6 +600,7 @@ def main(argv: Optional[list] = None) -> int:
     if arguments[:1] and arguments[0] in {
         "index",
         "search",
+        "ask",
         "library",
         "toc",
         "mcp",
