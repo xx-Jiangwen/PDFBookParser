@@ -166,10 +166,11 @@ def build_retrieval_parser() -> argparse.ArgumentParser:
             "vector",
             "hybrid",
             "hybrid_hier",
+            "hybrid_rerank",
             "route_hybrid",
             "route_only",
         ],
-        default="hybrid",
+        default=None,
     )
     search_parser.add_argument("--book-id", action="append")
     search_parser.add_argument("--scope")
@@ -408,7 +409,7 @@ def _run_retrieval_command(arguments: list) -> int:
                     args.db,
                     args.query,
                     top_k=max(1, min(50, args.top_k)),
-                    mode=args.mode,
+                    mode=args.mode or config.retrieval_default_mode,
                     book_ids=args.book_id,
                     scope_node_id=args.scope,
                     min_level=args.min_level,
@@ -583,6 +584,10 @@ def _run_retrieval_command(arguments: list) -> int:
 
 def main(argv: Optional[list] = None) -> int:
     arguments = list(argv) if argv is not None else list(sys.argv[1:])
+    if arguments[:2] == ["eval", "structqa"]:
+        from .structqa_evaluation import structqa_eval_main
+
+        return structqa_eval_main(arguments[2:])
     if arguments[:2] == ["eval", "agent"]:
         from .retrieval_agent_evaluation import agent_eval_main
 

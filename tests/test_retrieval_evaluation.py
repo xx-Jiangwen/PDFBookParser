@@ -9,13 +9,11 @@ from unittest.mock import patch
 
 from pdfbookparser.config import Config
 from pdfbookparser.llm import extract_json
-from pdfbookparser.retrieval.indexer import index_document
-from pdfbookparser.retrieval.store import connect_database
 from pdfbookparser.retrieval_evaluation import (
     PromptCache,
+    _dataset_questions,
     _rule_status,
     _validation_map,
-    _dataset_questions,
     aggregate_metrics,
     bootstrap_pair,
     collect_book_chunks,

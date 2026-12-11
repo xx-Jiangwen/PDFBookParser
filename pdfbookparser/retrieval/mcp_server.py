@@ -63,6 +63,7 @@ TOOLS = [
                     "vector",
                     "hybrid",
                     "hybrid_hier",
+                    "hybrid_rerank",
                     "route_hybrid",
                     "route_only",
                 ],
@@ -158,7 +159,14 @@ def _call_tool(
                 db,
                 query,
                 top_k=top_k,
-                mode=str(arguments.get("mode") or "hybrid"),
+                mode=str(
+                    arguments.get("mode")
+                    or (
+                        gateway.config.retrieval_default_mode
+                        if gateway is not None
+                        else "hybrid"
+                    )
+                ),
                 book_ids=[book_id] if book_id else None,
                 scope_node_id=arguments.get("scope_node_id"),
                 expand=str(arguments.get("expand") or "chunk"),

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .config import Config
-from .llm import ModelGateway, extract_json
+from .llm import ModelGateway
 from .retrieval.backend import RetrievalBackend, select_backend
 from .retrieval.search import SearchOptions, search
 from .retrieval.tokenizer import tokenize
@@ -313,6 +313,22 @@ class PromptCache:
                 and isinstance(parsed.get("citations"), list)
             )
         if purpose == "P3c 答案判官":
+            try:
+                score = int(parsed.get("score"))
+            except (TypeError, ValueError):
+                return False
+            return 0 <= score <= 2
+        if purpose.startswith("P3d T") and purpose.endswith("结构问题生成"):
+            value = parsed.get("question") or parsed.get("text")
+            return isinstance(value, str) and bool(value.strip())
+        if purpose.startswith("P3d T") and purpose.endswith("结构问题校验"):
+            return (
+                isinstance(parsed.get("answerable"), bool)
+                and isinstance(parsed.get("self_contained"), bool)
+                and isinstance(parsed.get("intent_valid"), bool)
+                and 1 <= int(parsed.get("specific") or 0) <= 3
+            )
+        if purpose == "P3d 结构问答判官":
             try:
                 score = int(parsed.get("score"))
             except (TypeError, ValueError):
@@ -1357,11 +1373,6 @@ def run_evaluation(
             ),
         }
     significance = []
-    baseline_rows = {
-        (row["backend"], row["qid"]): row
-        for row in all_rows
-        if row["mode"] == "hybrid"
-    }
     comparisons = (
         ("hybrid_hier", "hybrid"),
         ("hybrid", "bm25"),

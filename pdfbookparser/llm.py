@@ -10,6 +10,7 @@ import base64
 import datetime
 import json
 import logging
+import os
 import re
 import socket
 import threading
@@ -191,7 +192,11 @@ class ModelGateway:
             },
         )
         with urllib.request.urlopen(request, timeout=self.config.llm_timeout) as response:
-            raw = response.read().decode("utf-8", errors="replace")
+            timer = self._start_request_watchdog(response)
+            try:
+                raw = response.read().decode("utf-8", errors="replace")
+            finally:
+                timer.cancel()
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("模型接口返回非 JSON 对象")
@@ -216,7 +221,56 @@ class ModelGateway:
             },
         )
         with urllib.request.urlopen(request, timeout=self.config.llm_timeout) as response:
-            return _parse_sse_stream(response)
+            timer = self._start_request_watchdog(response)
+            try:
+                return _parse_sse_stream(response)
+            finally:
+                timer.cancel()
+
+    def _start_request_watchdog(self, response: Any) -> threading.Timer:
+        """Close a response after the configured hard wall-clock limit."""
+        def abort() -> None:
+            try:
+                descriptor = os.dup(response.fileno())
+                duplicate = socket.socket(
+                    response.fp.raw._sock.family
+                    if getattr(getattr(response, "fp", None), "raw", None)
+                    else socket.AF_INET,
+                    socket.SOCK_STREAM,
+                    fileno=descriptor,
+                )
+                try:
+                    duplicate.shutdown(socket.SHUT_RDWR)
+                finally:
+                    duplicate.close()
+            except Exception:
+                pass
+            try:
+                raw = getattr(getattr(response, "fp", None), "raw", None)
+                sock = getattr(raw, "_sock", None)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            except Exception:
+                pass
+            try:
+                response.close()
+            except Exception:
+                pass
+
+        timer = threading.Timer(
+            max(1.0, float(self.config.llm_timeout)),
+            abort,
+        )
+        timer.daemon = True
+        timer.start()
+        return timer
 
     def _chat_url(self) -> str:
         base = self.config.llm_base_url.rstrip("/")

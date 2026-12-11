@@ -34,14 +34,3 @@ target-version = "py39"
 
 [tool.ruff.lint]
 select = ["E4", "E9", "F", "I"]
-
-[tool.ruff.lint.per-file-ignores]
-# P3d is in flight and owns these modules. Remove these temporary ignores when
-# that work merges.
-"pdfbookparser/retrieval_agent_evaluation.py" = ["F821", "E731", "I001"]
-"pdfbookparser/retrieval_evaluation.py" = ["F401", "F841", "I001"]
-# P3d is also editing agent/search; keep their lint-only issues out of this task.
-"pdfbookparser/retrieval/agent.py" = ["I001"]
-"pdfbookparser/retrieval/search.py" = ["F401", "I001"]
-"tests/test_retrieval_agent_evaluation.py" = ["I001"]
-"tests/test_retrieval_evaluation.py" = ["F401", "I001", "E731"]

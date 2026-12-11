@@ -63,5 +63,9 @@
   "es_analyzer": "auto",
   "es_use_proxy": "auto",
   "es_timeout": 30.0,
-  "retrieval_backend": "es"
+  "retrieval_backend": "es",
+  "rerank_model": "qwen3-rerank",
+  "rerank_candidates": 20,
+  "rerank_cache_dir": "output/cache/rerank",
+  "retrieval_default_mode": "hybrid_rerank"
 }

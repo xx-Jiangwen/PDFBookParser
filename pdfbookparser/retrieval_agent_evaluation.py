@@ -11,13 +11,12 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .config import Config
 from .llm import ModelGateway
 from .retrieval.agent import TOOLS, RetrievalAgent, verify_citation
 from .retrieval.backend import RetrievalBackend, select_backend
-from .retrieval.router import route
 from .retrieval.router import (
     ROUTER_MAX_K,
     RouterCache,
@@ -26,6 +25,7 @@ from .retrieval.router import (
     cached_route_parsed,
     compact_toc,
     estimate_tokens,
+    route,
 )
 from .retrieval.search import SearchOptions, search
 from .retrieval_evaluation import (

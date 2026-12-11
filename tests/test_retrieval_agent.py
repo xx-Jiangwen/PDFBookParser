@@ -212,6 +212,108 @@ class AgentProtocolTest(AgentTestBase):
             )
         )
 
+    def test_json_prompt_contains_full_finish_schema_and_toc_answer(self):
+        config = Config(llm_model="fake", agent_max_steps=4)
+        gateway = FakeAgentGateway(
+            config,
+            json_actions=[
+                ("get_toc", {"book_id": "synthetic", "depth": 2}),
+                (
+                    "finish",
+                    {
+                        "answer": "本章包括第一节 牛顿定律。",
+                        "reference": self.node["node_id"],
+                    },
+                ),
+            ],
+        )
+        result = RetrievalAgent(
+            db=self.db,
+            backend=self.backend,
+            gateway=gateway,
+            config=config,
+            protocol="json",
+            trace_dir=str(Path(self.temporary.name) / "traces"),
+        ).ask("第一章包括哪几节？", book_id="synthetic")
+        prompt = gateway.json_requests[0][0][0]["content"]
+        for fragment in (
+            '"answer"',
+            '"answerable"',
+            '"citations"',
+            '"node_id"',
+            '"page_start"',
+            '"page_end"',
+            "结构题",
+        ):
+            self.assertIn(fragment, prompt)
+        self.assertTrue(result["answerable"])
+        self.assertIn("本章包括", result["answer"])
+        self.assertEqual(result["citations"][0]["status"], "verified")
+        self.assertEqual(result["citations"][0]["reason"], "目录节点存在")
+        self.assertTrue(result["finish_args_repaired"])
+        trace = Path(result["trace_path"]).read_text(encoding="utf-8")
+        self.assertIn('"finish_args_repaired": true', trace)
+
+    def test_finish_reference_quote_repairs_citation_and_answerable(self):
+        config = Config(llm_model="fake", agent_max_steps=4)
+        gateway = FakeAgentGateway(
+            config,
+            json_actions=[
+                ("read_section", {"node_id": self.node["node_id"]}),
+                (
+                    "finish",
+                    {
+                        "answer": "牛顿第二定律说明力、质量和加速度的关系。",
+                        "reference": self.node["node_id"],
+                        "quote": self.quote,
+                    },
+                ),
+            ],
+        )
+        result = RetrievalAgent(
+            db=self.db,
+            backend=self.backend,
+            gateway=gateway,
+            config=config,
+            protocol="json",
+            trace_dir=str(Path(self.temporary.name) / "traces"),
+        ).ask("牛顿第二定律是什么？", book_id="synthetic")
+        self.assertTrue(result["answerable"])
+        self.assertTrue(result["finish_args_repaired"])
+        citation = result["citations"][0]
+        self.assertEqual(citation["node_id"], self.node["node_id"])
+        self.assertEqual(citation["page_start"], self.node["page_start"])
+        self.assertEqual(citation["page_end"], self.node["page_end"])
+        self.assertEqual(citation["status"], "verified")
+
+    def test_search_aliases_and_evidence_nodes(self):
+        config = Config(llm_model="fake", agent_max_steps=4)
+        gateway = FakeAgentGateway(
+            config,
+            json_actions=[
+                (
+                    "search",
+                    {
+                        "keyword": "牛顿第二定律",
+                        "book": "synthetic",
+                        "top_k": 2,
+                    },
+                ),
+                self.finish_action(),
+            ],
+        )
+        result = RetrievalAgent(
+            db=self.db,
+            backend=self.backend,
+            gateway=gateway,
+            config=config,
+            protocol="json",
+            trace_dir=str(Path(self.temporary.name) / "traces"),
+        ).ask("牛顿第二定律", book_id="synthetic")
+        self.assertEqual(result["steps"], 1)
+        self.assertIn(self.node["node_id"], result["evidence_nodes"])
+        self.assertIn("hits", result["steps_detail"][0]["observation"])
+
     def test_auto_falls_back_from_native_tools_to_json(self):
         config = Config(llm_model="fake", agent_max_steps=3)
         gateway = FakeAgentGateway(

@@ -29,6 +29,7 @@ flowchart LR
 | P3c 引用校验 | S3 verified 0.958，partial 0.021 |
 | 强制结束修复 | S3 0.233 → 0.033 |
 | 跨书拒答 | S1 / S2 / S3 均为 1.000 |
+| P3d 重排 | 测试集共 40 题：R@3 0.950 → 1.000；MRR 0.875 → 0.975 |
 
 以上真实评测使用合成问答，均未完成人工审核；P3c 每本书只有 15 道测试题，
 置信区间较宽。
@@ -38,6 +39,7 @@ flowchart LR
 - 检索评测固定划分开发集与测试集，参数只在开发集选择。
 - 章节层级重排和目录路由未带来稳定提升，已分别回退为等价 `hybrid` 与工具模式。
 - P3c 路由结论来自 deepseek-v4.1-flash，主三系统结论来自 qwen3.8-27b，不能拼成同一模型结论。
+- 结构问答（24 题）上 Agent 与单次 RAG 打平；把目录直接塞给模型同样没有帮助。
 
 ### 快速开始
 
@@ -408,7 +410,7 @@ Agent 的每个观察按 `agent_observation_chars` 截断，已读证据表每�
 目录路由研究来自独立的 `deepseek-v4.1-flash` 运行：测试集
 route_hit@1/3/5 为 0.7333/0.8000/0.8167；开发集选择 k=3，但测试集
 `route_hybrid_k3` 的节 R@3 为 0.900，低于 `hybrid` 的 0.9333，
-95% CI 为 [-0.1167, 0.0500]，因此默认检索仍保持 `hybrid`。路由和三
+95% CI 为 [-0.1167, 0.0500]，因此路由没有作为默认检索方式（P3d 起默认模式为 `hybrid_rerank`，见下文）。路由和三
 系统数字来自不同模型，不能视为同一模型的端到端结论。三系统正确拒答
 率均为 1.0；S3 平均压缩 0.1333 次。
 
@@ -417,6 +419,59 @@ run 1 使用 `deepseek-v4.1-flash`、12000 Agent 预算，且强制 finish
 run 2 的 S3 强制结束率由 0.2333 降到 0.0333，答案分由 1.5667 升到
 1.6667。两次都只有 15 题/本，bootstrap 区间很宽，不能把差异解释为
 稳定总体提升。
+
+P3d 将评测扩展到需要目录结构或跨节综合的问题。`eval structqa` 会从
+目录树生成子节列举、章节定位、计数和首次出现题，并用独立生成模型
+生成、校验跨范围题和比较题；最终比较 S1、S1-toc、Agent 和确定性自适
+应策略。`hybrid_rerank` 对 hybrid 前 N 条候选调用可配置的 DashScope
+重排模型，失败自动回退，CLI、HTTP、MCP 和 Agent search 都可显式使用。
+真实评测必须先运行 `--dry-run`，确认统一模型和 token 预算后再调用接口：
+
+```bash
+python3 -m pdfbookparser eval structqa gen \
+  --book-id physics-1 \
+  --book-id shiji-selected \
+  --config config.local.json
+
+python3 -m pdfbookparser eval structqa run \
+  --dataset output/eval/structqa/datasets/<date>/physics-1.qa.json \
+            output/eval/structqa/datasets/<date>/shiji-selected.qa.json \
+  --p3b-dataset output/eval/retrieval/physics-1.qa.json \
+                output/eval/retrieval/shiji-selected.qa.json \
+  --config config.local.json \
+  --dry-run
+```
+
+最终 P3d 运行的 T5/T6 由 `qwen3.8-2.4t-a95b` 生成/校验，作答、Agent
+和判官统一使用 `qwen3.7-plus`。每本测试集 12 道结构题；S2 因 P3c
+未发现路由增益而省略，Agent 仍可调用 route 工具。合并结果：
+
+| 系统 | 自动分 | 证据召回 | n |
+|---|---:|---:|---:|
+| S1 | 0.8279 | 0.8333 | 24 |
+| S1-toc | 0.8111 | 0.8333 | 24 |
+| S3 | 0.8260 | 0.9167 | 24 |
+| S4 | 0.8208 | 0.9167 | 24 |
+
+结论：修复输出契约后，Agent 在结构问答整体上与单次 RAG 打平；按书看，S3 在《史记》上更好、在物理上更差；Agent 引用到正确节点的频率略高，但配对 bootstrap 跨 0，差异不显著（n=24）。新 S3/S4 的 T5/T6 判官分和 P3b-S4 检查缺失。
+
+run 1 的旧 S3/S4 数字受 JSON 动作协议缺少参数 schema、严格 finish
+解码丢弃目录答案与 `reference/quote` 引用的影响，已由离线 trace 重建替换。
+S3 按书自动分为 physics-1 0.6519（S1 0.7889）、shiji-selected 1.0000
+（S1 0.8669）；S3 相对 S1 的合并自动分差为 -0.0019，95% CI
+[-0.1323, 0.1331]，证据召回差为 +0.0833，95% CI [0, 0.2083]。
+两个剩余 Agent 失败来自 TOC 观察在 2500 字符处截断且没有提示模型展开
+子树：physics-1:q0007 误答该节没有子节，physics-1:q0021 反复读取
+`get_toc` 后达到步数上限。
+
+最终
+`qwen3-rerank` 将测试集节 R@3 从 0.9500 提到 1.0000、MRR@10 从
+0.8750 提到 0.9750，因此默认检索模式改为 `hybrid_rerank`。早期
+`qwen3.7-text-rerank` 的 120 次查询中 7 次额度回退，已从主表移除。
+该默认决策基于开发集和测试集各 40 题（两本各 20 题）。
+
+题型、金标、自动评分、重排决策和 S4 路由规则见
+[检索评测说明](docs/检索评测说明.md)与[检索设计](docs/检索设计.md)。
 
 MCP stdio 服务：
 

@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import math
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .backend import QueryInput, RecallHit, RetrievalBackend, create_backend
+from .rerank import rerank_documents
 from .tokenizer import tokenize, unique_query_terms
 
 RRF_K = 60
@@ -17,6 +17,7 @@ MODES = {
     "vector",
     "hybrid",
     "hybrid_hier",
+    "hybrid_rerank",
     "route_hybrid",
     "route_only",
 }
@@ -38,6 +39,7 @@ class SearchOptions:
     section_confidence: float = 0.0
     section_top_k: int = 0
     route_k: int = 3
+    rerank_candidates: Optional[int] = None
 
 
 def _get_backend(
@@ -350,6 +352,98 @@ def _filters(
     }
 
 
+def _rerank_response(
+    response: Mapping[str, Any],
+    rerank_result: Mapping[str, Any],
+    *,
+    top_k: int,
+    max_chars: int,
+    max_per_node: int,
+    started: float,
+) -> Dict[str, Any]:
+    hits = [dict(hit) for hit in response.get("hits") or []]
+    results = rerank_result.get("results") or []
+    order = [
+        int(item.get("index"))
+        for item in results
+        if isinstance(item, dict)
+        and isinstance(item.get("index"), int)
+        and 0 <= int(item.get("index")) < len(hits)
+    ]
+    order.extend(index for index in range(len(hits)) if index not in order)
+    scores = {
+        int(item["index"]): float(item.get("relevance_score") or 0.0)
+        for item in results
+        if isinstance(item, dict)
+        and isinstance(item.get("index"), int)
+    }
+    selected = []
+    per_node: Dict[str, int] = {}
+    remaining = max(1, int(max_chars))
+    for index in order:
+        hit = hits[index]
+        node_id = str((hit.get("location") or {}).get("node_id") or "")
+        if node_id and per_node.get(node_id, 0) >= max_per_node:
+            continue
+        chunk = dict(hit.get("chunk") or {})
+        context = hit.get("context") or {}
+        before = list(context.get("before") or [])
+        after = list(context.get("after") or [])
+        text = str(chunk.get("text") or "")
+        content_length = len(text) + sum(
+            len(str(value)) for value in before + after
+        )
+        truncated = False
+        if content_length > remaining:
+            text = text[:remaining]
+            before = []
+            after = []
+            truncated = True
+        if not text and selected:
+            break
+        remaining -= len(text)
+        chunk["text"] = text
+        hit["chunk"] = chunk
+        hit["context"] = {"before": before, "after": after}
+        hit["score"] = round(
+            scores.get(index, float(hit.get("score") or 0.0)),
+            6,
+        )
+        match = dict(hit.get("match") or {})
+        match["rerank_score"] = hit["score"]
+        match["rerank_rank"] = len(selected) + 1
+        hit["match"] = match
+        hit["rank"] = len(selected) + 1
+        selected.append(hit)
+        if node_id:
+            per_node[node_id] = per_node.get(node_id, 0) + 1
+        if truncated:
+            response = {**response, "truncated": True}
+        if len(selected) >= top_k or remaining <= 0:
+            break
+    payload = {
+        **response,
+        "hits": selected,
+        "took_ms": int((time.monotonic() - started) * 1000),
+    }
+    payload["rerank"] = {
+        "model": rerank_result.get("model"),
+        "candidates": len(hits),
+        "cache_hit": bool(rerank_result.get("cache_hit")),
+        "usage": dict(rerank_result.get("usage") or {}),
+        "fallback": bool(rerank_result.get("fallback")),
+        "warning": rerank_result.get("warning"),
+    }
+    if rerank_result.get("fallback"):
+        payload["mode_resolved"] = "hybrid"
+        payload.setdefault("warnings", []).append(
+            str(rerank_result.get("warning") or "重排失败，已回退为 hybrid")
+        )
+    else:
+        payload["mode_resolved"] = "hybrid_rerank"
+    return payload
+
+
 def search(
     db: str,
     query: str,
@@ -378,7 +472,7 @@ def search(
             **_empty_response(query, mode, started),
             "error": (
                 "mode 必须是 bm25、vector、hybrid、hybrid_hier、"
-                "route_hybrid 或 route_only"
+                "hybrid_rerank、route_hybrid 或 route_only"
             ),
         }
     if expand not in {"chunk", "section"}:
@@ -407,6 +501,81 @@ def search(
         response["mode_resolved"] = (
             "hybrid" if mode == "hybrid_hier" else mode
         )
+        if mode == "hybrid_rerank":
+            configured_candidates = (
+                effective.rerank_candidates
+                if effective.rerank_candidates is not None
+                else getattr(
+                    getattr(gateway, "config", None),
+                    "rerank_candidates",
+                    max(20, top_k),
+                )
+            )
+            candidate_n = max(1, int(configured_candidates), top_k)
+            fallback = search(
+                db,
+                query,
+                top_k=candidate_n,
+                mode="hybrid",
+                book_ids=book_ids,
+                scope_node_id=scope_node_id,
+                min_level=min_level,
+                max_level=max_level,
+                context_chunks=0,
+                expand=expand,
+                max_chars=10_000_000,
+                include_hierarchy=include_hierarchy,
+                gateway=gateway,
+                backend=store,
+                options=effective,
+            )
+            fallback["mode"] = mode
+            if fallback.get("error"):
+                return fallback
+            if gateway is None:
+                rerank_result = {
+                    "results": [],
+                    "usage": {},
+                    "cache_hit": False,
+                    "model": "",
+                    "fallback": True,
+                    "warning": (
+                        "重排需要可用的模型网关，已回退为 hybrid"
+                    ),
+                }
+            else:
+                documents = [
+                    "%s\n%s"
+                    % (
+                        hit.get("location", {}).get("breadcrumb", ""),
+                        str(hit.get("chunk", {}).get("text") or "")[:6000],
+                    )
+                    for hit in fallback.get("hits") or []
+                ]
+                rerank_result = rerank_documents(
+                    query,
+                    documents,
+                    gateway=gateway,
+                )
+            reranked = _rerank_response(
+                fallback,
+                rerank_result,
+                top_k=top_k,
+                max_chars=max_chars,
+                max_per_node=effective.max_per_node,
+                started=started,
+            )
+            reranked["query"] = query
+            reranked["mode"] = mode
+            reranked["warnings"] = (
+                list(fallback.get("warnings") or [])
+                + list(response.get("warnings") or [])
+            )
+            if rerank_result.get("warning"):
+                reranked["warnings"].append(
+                    str(rerank_result["warning"])
+                )
+            return reranked
         if mode in {"route_hybrid", "route_only"}:
             if gateway is None or len(book_ids or []) != 1:
                 response["warnings"].append(

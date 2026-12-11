@@ -1149,12 +1149,16 @@ class _Handler(BaseHTTPRequestHandler):
             top_k = int(params.get("top_k") or 5)
             if top_k < 1 or top_k > 50:
                 raise ValueError("top_k 必须在 1–50 之间")
-            mode = params.get("mode") or "hybrid"
+            mode = (
+                params.get("mode")
+                or self.base_config.retrieval_default_mode
+            )
             if mode not in {
                 "bm25",
                 "vector",
                 "hybrid",
                 "hybrid_hier",
+                "hybrid_rerank",
                 "route_hybrid",
                 "route_only",
             }:

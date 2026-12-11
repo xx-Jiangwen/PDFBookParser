@@ -100,6 +100,15 @@ _ENV_MAP = {
     "PDFBP_ROUTER_MAX_TOC_CHARS": ("router_max_toc_chars", _as_int),
     "PDFBP_ROUTER_MIN_CONFIDENCE": ("router_min_confidence", _as_float),
     "PDFBP_ROUTER_CACHE_DIR": ("router_cache_dir", str),
+    "PDFBP_RERANK_MODEL": ("rerank_model", str),
+    "PDFBP_RERANK_CANDIDATES": ("rerank_candidates", _as_int),
+    "PDFBP_RERANK_CACHE_DIR": ("rerank_cache_dir", str),
+    "PDFBP_TOC_PROMPT_MAX_CHARS": ("toc_prompt_max_chars", _as_int),
+    "PDFBP_ADAPTIVE_SCORE_THRESHOLD": (
+        "adaptive_score_threshold",
+        _as_float,
+    ),
+    "PDFBP_RETRIEVAL_DEFAULT_MODE": ("retrieval_default_mode", str),
     "PDFBP_AGENT_OBSERVATION_CHARS": ("agent_observation_chars", _as_int),
     "PDFBP_AGENT_FINISH_EVIDENCE_CHARS": (
         "agent_finish_evidence_chars",
@@ -173,6 +182,12 @@ class Config:
         router_max_toc_chars: 单次目录路由的字符上限。
         router_min_confidence: 路由器可接受的最低置信度。
         router_cache_dir: 路由模型回复缓存目录。
+        rerank_model: DashScope 文本重排模型名。
+        rerank_candidates: ``hybrid_rerank`` 送入重排的 hybrid 候选数。
+        rerank_cache_dir: 重排成功响应的缓存目录。
+        toc_prompt_max_chars: S1-toc 单次目录提示的最大字符数。
+        adaptive_score_threshold: S4 根据 top-1 RRF 分数升级的最低阈值。
+        retrieval_default_mode: 未显式指定 mode 时各入口使用的检索模式。
         agent_observation_chars: Agent 单条观察最大字符数。
         agent_finish_evidence_chars: 强制结束时送给模型的证据字符上限。
         agent_max_steps: Agent 最大 ReAct 步数。
@@ -252,6 +267,12 @@ class Config:
     router_max_toc_chars: int = 6000
     router_min_confidence: float = 0.35
     router_cache_dir: str = "output/cache/retrieval"
+    rerank_model: str = "qwen3-rerank"
+    rerank_candidates: int = 20
+    rerank_cache_dir: str = "output/cache/rerank"
+    toc_prompt_max_chars: int = 6000
+    adaptive_score_threshold: float = 0.0
+    retrieval_default_mode: str = "hybrid_rerank"
     agent_observation_chars: int = 2500
     agent_finish_evidence_chars: int = 6000
     agent_max_steps: int = 6
@@ -374,6 +395,31 @@ class Config:
             0.0,
             min(1.0, float(self.router_min_confidence)),
         )
+        self.rerank_model = (self.rerank_model or "").strip()
+        self.rerank_candidates = max(1, int(self.rerank_candidates))
+        self.toc_prompt_max_chars = max(
+            500,
+            int(self.toc_prompt_max_chars),
+        )
+        self.adaptive_score_threshold = max(
+            0.0,
+            float(self.adaptive_score_threshold),
+        )
+        self.retrieval_default_mode = (
+            self.retrieval_default_mode or "hybrid_rerank"
+        ).strip().lower()
+        if self.retrieval_default_mode not in {
+            "bm25",
+            "vector",
+            "hybrid",
+            "hybrid_hier",
+            "hybrid_rerank",
+            "route_hybrid",
+            "route_only",
+        }:
+            raise ValueError(
+                "retrieval_default_mode 必须是受支持的检索模式"
+            )
         self.agent_observation_chars = max(
             200,
             int(self.agent_observation_chars),

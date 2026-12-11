@@ -5,6 +5,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from pdfbookparser.config import Config
+from pdfbookparser.retrieval.router import (
+    RouterCache,
+    compact_toc,
+    toc_fingerprint,
+)
 from pdfbookparser.retrieval_agent_evaluation import (
     _write_partial_report,
     estimate_evaluation_tokens,
@@ -13,11 +18,6 @@ from pdfbookparser.retrieval_agent_evaluation import (
     run_agent_evaluation,
     stable_sample,
     stable_split_sample,
-)
-from pdfbookparser.retrieval.router import (
-    RouterCache,
-    compact_toc,
-    toc_fingerprint,
 )
 from pdfbookparser.retrieval_evaluation import PromptCache
 
