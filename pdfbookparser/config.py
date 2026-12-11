@@ -108,6 +108,7 @@ _ENV_MAP = {
     ),
     "PDFBP_RETRIEVAL_DEFAULT_MODE": ("retrieval_default_mode", str),
     "PDFBP_AGENT_OBSERVATION_CHARS": ("agent_observation_chars", _as_int),
+    "PDFBP_AGENT_TOC_CHARS": ("agent_toc_chars", _as_int),
     "PDFBP_AGENT_FINISH_EVIDENCE_CHARS": (
         "agent_finish_evidence_chars",
         _as_int,
@@ -185,6 +186,7 @@ class Config:
         adaptive_score_threshold: S4 根据 top-1 RRF 分数升级的最低阈值。
         retrieval_default_mode: 未显式指定 mode 时各入口使用的检索模式。
         agent_observation_chars: Agent 单条观察最大字符数。
+        agent_toc_chars: Agent 单次目录观察的最大字符数。
         agent_finish_evidence_chars: 强制结束时送给模型的证据字符上限。
         agent_max_steps: Agent 最大 ReAct 步数。
         agent_max_tokens: Agent 累计输入 token 预算。
@@ -268,6 +270,7 @@ class Config:
     adaptive_score_threshold: float = 0.0
     retrieval_default_mode: str = "hybrid_rerank"
     agent_observation_chars: int = 2500
+    agent_toc_chars: int = 6000
     agent_finish_evidence_chars: int = 6000
     agent_max_steps: int = 6
     agent_max_tokens: int = 24000
@@ -413,6 +416,10 @@ class Config:
         self.agent_observation_chars = max(
             200,
             int(self.agent_observation_chars),
+        )
+        self.agent_toc_chars = max(
+            1000,
+            int(self.agent_toc_chars),
         )
         self.agent_finish_evidence_chars = max(
             1000,

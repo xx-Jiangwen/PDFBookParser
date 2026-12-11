@@ -56,6 +56,9 @@ def compact_toc(
     *,
     node_id: Optional[str] = None,
     max_level: Optional[int] = None,
+    outline: bool = False,
+    relative_level: bool = False,
+    include_child_count: bool = False,
 ) -> str:
     """Render ``node_id | indented path | pages`` without body evidence."""
     nodes = backend.get_all_nodes([book_id])
@@ -71,6 +74,19 @@ def compact_toc(
     else:
         selected = nodes
     lines = []
+    root_level = (
+        int(nodes[node_id].get("level") or 1)
+        if node_id and node_id in nodes
+        else 1
+    )
+    children: Dict[str, int] = {}
+    if include_child_count:
+        for value in nodes.values():
+            parent_id = value.get("parent_id")
+            if parent_id:
+                children[str(parent_id)] = (
+                    children.get(str(parent_id), 0) + 1
+                )
     for value in sorted(
         selected.values(),
         key=lambda item: (
@@ -79,19 +95,45 @@ def compact_toc(
         ),
     ):
         level = int(value.get("level") or 1)
-        if max_level is not None and level > max_level:
+        depth_level = (
+            level - root_level + 1 if relative_level else level
+        )
+        if max_level is not None and depth_level > max_level:
             continue
         path = " > ".join(str(part) for part in value.get("path", []))
-        lines.append(
-            "%s | %s%s | %s-%s"
-            % (
-                value["node_id"],
-                "  " * max(0, level - 1),
-                path,
-                value.get("page_start"),
-                value.get("page_end"),
+        if outline:
+            indent_level = (
+                level - root_level if relative_level else level
             )
-        )
+            title = str(value.get("title") or path)
+            suffix = ""
+            if include_child_count:
+                suffix = " | children=%d" % children.get(
+                    str(value["node_id"]),
+                    0,
+                )
+            lines.append(
+                "%s | %s%s | %s-%s%s"
+                % (
+                    value["node_id"],
+                    "  " * max(0, indent_level - 1),
+                    title,
+                    value.get("page_start"),
+                    value.get("page_end"),
+                    suffix,
+                )
+            )
+        else:
+            lines.append(
+                "%s | %s%s | %s-%s"
+                % (
+                    value["node_id"],
+                    "  " * max(0, level - 1),
+                    path,
+                    value.get("page_start"),
+                    value.get("page_end"),
+                )
+            )
     return "\n".join(lines)
 
 
