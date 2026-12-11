@@ -161,6 +161,74 @@ class StructQAEvaluationTest(unittest.TestCase):
             )
             self.assertFalse(output.exists())
 
+    def test_agent_only_dry_run_uses_baseline_usage_without_calls(self):
+        baseline = {
+            "structqa": {
+                "rows": [
+                    {
+                        "system": "S3",
+                        "tokens": 50000,
+                        "llm_calls": 20,
+                    },
+                    {
+                        "system": "S4",
+                        "tokens": 50000,
+                        "llm_calls": 20,
+                    },
+                ]
+            },
+            "p3b": {
+                "test_rows": [
+                    {
+                        "system": "S4",
+                        "tokens": 12000,
+                        "steps": 2,
+                    }
+                ]
+            },
+        }
+
+        class NoCallGateway:
+            def __getattr__(self, name):
+                raise AssertionError("dry-run called gateway.%s" % name)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "agentfix"
+            result = run_structqa_evaluation(
+                [
+                    {
+                        "book_id": "book",
+                        "questions": [{"qid": "book:q1"}],
+                        "stats": {"type_counts": {"T1": 1}},
+                    }
+                ],
+                [{"book_id": "book", "questions": []}],
+                backend=StructureBackend(),
+                gateway=NoCallGateway(),
+                config=Config(llm_model="fake"),
+                db="unused",
+                output_dir=str(output),
+                cache_dir=str(Path(temporary) / "cache"),
+                sample=1,
+                workers=1,
+                seed=1,
+                bootstrap_iterations=1,
+                rerank_dev_sample=1,
+                rerank_test_sample=1,
+                threshold_dev_sample=1,
+                p3b_test_sample=1,
+                dry_run=True,
+                generation_model="generator",
+                only_s3_s4=True,
+                baseline_report=baseline,
+            )
+            self.assertTrue(result["only_s3_s4"])
+            self.assertGreater(
+                result["token_estimate"]["estimated_input_tokens"],
+                62000,
+            )
+            self.assertFalse(output.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

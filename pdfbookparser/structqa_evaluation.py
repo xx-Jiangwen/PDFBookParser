@@ -517,6 +517,9 @@ def _score_structqa_result(
         "judge_score": judge_score,
         "answerable": bool(result.get("answerable")),
         "forced_finish": bool(result.get("forced_finish")),
+        "finish_args_repaired": bool(
+            result.get("finish_args_repaired")
+        ),
         "steps": int(result.get("steps") or 0),
         "tokens": int(result.get("tokens") or 0),
         "output_tokens": int(result.get("output_tokens") or 0),
@@ -530,6 +533,7 @@ def _score_structqa_result(
         "citations": _citation_counts(result.get("citations") or []),
         "trace_path": trace_path,
         "agent_trace_path": result.get("trace_path"),
+        "evidence_nodes": list(result.get("evidence_nodes") or []),
         "question": question,
         "result": result,
     }
@@ -629,20 +633,26 @@ def _evaluate_structqa_question(
     db: str,
     cache: PromptCache,
     trace_dir: str,
+    selected_systems: Sequence[str] = SYSTEMS,
 ) -> List[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
     results = {}
+    required_systems = set(selected_systems)
+    if "S4" in required_systems:
+        required_systems.add("S1")
+        required_systems.add("S3")
     for system in ("S1", "S1-toc", "S3"):
-        results[system] = _run_system_answer(
-            system,
-            question,
-            dataset=dataset,
-            backend=backend,
-            gateway=gateway,
-            config=config,
-            db=db,
-            cache=cache,
-            trace_dir=trace_dir,
-        )
+        if system in required_systems:
+            results[system] = _run_system_answer(
+                system,
+                question,
+                dataset=dataset,
+                backend=backend,
+                gateway=gateway,
+                config=config,
+                db=db,
+                cache=cache,
+                trace_dir=trace_dir,
+            )
     results["S4"] = _s4_from_precomputed(
         question,
         s1_result=results["S1"],
@@ -661,7 +671,7 @@ def _evaluate_structqa_question(
             cache=cache,
             trace_dir=trace_dir,
         )
-        for system in SYSTEMS
+        for system in selected_systems
     ]
 
 
@@ -780,6 +790,12 @@ def _summarize_structqa(
                 else 0.0,
                 "forced_finish_rate": _mean(
                     row["forced_finish"] for row in selected
+                ),
+                "answerable_rate": _mean(
+                    row["answerable"] for row in selected
+                ),
+                "finish_repaired_rate": _mean(
+                    row.get("finish_args_repaired") for row in selected
                 ),
                 "average_steps": _mean(
                     row["steps"] for row in selected
@@ -912,6 +928,7 @@ def evaluate_structqa_systems(
     workers: int,
     seed: int,
     bootstrap_iterations: int,
+    selected_systems: Sequence[str] = SYSTEMS,
 ) -> Dict[str, Any]:
     cache = PromptCache(cache_dir, gateway)
     samples = {}
@@ -934,6 +951,7 @@ def evaluate_structqa_systems(
         db=db,
         cache=cache,
         trace_dir=os.path.join(output_dir, "traces"),
+        selected_systems=selected_systems,
     )
     if workers > 1 and len(tasks) > 1:
         with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -1350,6 +1368,9 @@ def _p3b_rows(
                         else None
                     ),
                     "answerable": bool(result.get("answerable")),
+                    "finish_args_repaired": bool(
+                        result.get("finish_args_repaired")
+                    ),
                     "route_decision": (
                         result.get("route_decision") or "direct"
                     ),
@@ -1473,6 +1494,9 @@ def _summarize_p3b(
                 "reuse_rate": _mean(
                     row.get("reused") for row in selected
                 ),
+                "finish_repaired_rate": _mean(
+                    row.get("finish_args_repaired") for row in selected
+                ),
                 "average_steps": _mean(
                     row["steps"] for row in selected
                 ),
@@ -1552,26 +1576,41 @@ def evaluate_p3b_single_point(
     workers: int,
     seed: int,
     bootstrap_iterations: int,
+    agent_only: bool = False,
+    threshold_override: Optional[float] = None,
 ) -> Dict[str, Any]:
     cache = PromptCache(cache_dir, gateway)
     trace_dir = os.path.join(output_dir, "traces")
-    dev_rows = _p3b_rows(
-        datasets,
-        backend=backend,
-        gateway=gateway,
-        config=config,
-        db=db,
-        cache=cache,
-        trace_dir=trace_dir,
-        split="dev",
-        sample=threshold_dev_sample,
-        systems=("S1",),
-        workers=workers,
-    )
-    threshold = select_adaptive_threshold(dev_rows)
-    config.adaptive_score_threshold = float(
-        threshold["selected_threshold"]
-    )
+    if agent_only:
+        dev_rows = []
+        if threshold_override is not None:
+            config.adaptive_score_threshold = float(threshold_override)
+        threshold = {
+            "selected_threshold": config.adaptive_score_threshold,
+            "source": "baseline report",
+            "method": "复用 run 1 开发集选择的单参数阈值",
+            "candidates": [],
+        }
+        systems = ("S4",)
+    else:
+        dev_rows = _p3b_rows(
+            datasets,
+            backend=backend,
+            gateway=gateway,
+            config=config,
+            db=db,
+            cache=cache,
+            trace_dir=trace_dir,
+            split="dev",
+            sample=threshold_dev_sample,
+            systems=("S1",),
+            workers=workers,
+        )
+        threshold = select_adaptive_threshold(dev_rows)
+        config.adaptive_score_threshold = float(
+            threshold["selected_threshold"]
+        )
+        systems = ("S1", "S4")
     test_rows = _p3b_rows(
         datasets,
         backend=backend,
@@ -1582,7 +1621,7 @@ def evaluate_p3b_single_point(
         trace_dir=trace_dir,
         split="test",
         sample=test_sample,
-        systems=("S1", "S4"),
+        systems=systems,
         workers=workers,
     )
     return {
@@ -1596,6 +1635,283 @@ def evaluate_p3b_single_point(
             iterations=bootstrap_iterations,
         ),
     }
+
+
+def estimate_agent_fix_tokens(
+    baseline_report: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Estimate rerun input from run-1 observed S3/S4 usage plus schema overhead."""
+    rows = list((baseline_report.get("structqa") or {}).get("rows") or [])
+    observed = sum(
+        int(row.get("tokens") or 0)
+        for row in rows
+        if row.get("system") == "S3"
+    )
+    llm_calls = sum(
+        int(row.get("llm_calls") or 0)
+        for row in rows
+        if row.get("system") == "S3"
+    )
+    p3b_rows = list(
+        (baseline_report.get("p3b") or {}).get("test_rows") or []
+    )
+    observed += sum(
+        int(row.get("tokens") or 0)
+        for row in p3b_rows
+        if row.get("system") == "S4"
+    )
+    llm_calls += sum(
+        1
+        for row in p3b_rows
+        if row.get("system") == "S4"
+        and int(row.get("steps") or 0) > 0
+    )
+    schema_overhead = llm_calls * 1200
+    return {
+        "estimated_input_tokens": observed + schema_overhead,
+        "observed_run1_tokens": observed,
+        "estimated_schema_overhead_tokens": schema_overhead,
+        "estimate_method": (
+            "run-1 实际 S3 输入 token + P3b S4 实际输入 token，"
+            "再按每次 LLM 调用增加 1200 token 的完整 JSON schema 余量"
+        ),
+        "limit": 400000,
+        "within_limit": observed + schema_overhead <= 400000,
+    }
+
+
+def _agent_fix_comparison(
+    baseline_report: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    p3b: Mapping[str, Any],
+) -> List[Dict[str, Any]]:
+    old_rows = list((baseline_report.get("structqa") or {}).get("rows") or [])
+    result = []
+    for system in ("S3", "S4"):
+        old = [row for row in old_rows if row.get("system") == system]
+        new = [row for row in rows if row.get("system") == system]
+        for name, getter in (
+            ("automatic_score", lambda row: row.get("automatic_score", 0)),
+            (
+                "evidence_recall",
+                lambda row: (row.get("scores") or {}).get("evidence_recall", 0),
+            ),
+            ("judge_score", lambda row: row.get("judge_score", 0)),
+            ("answerable_rate", lambda row: bool(row.get("answerable"))),
+            (
+                "finish_repaired_rate",
+                lambda row: bool(row.get("finish_args_repaired")),
+            ),
+        ):
+            result.append(
+                {
+                    "system": system,
+                    "metric": name,
+                    "run1": _mean(
+                        float(getter(row) or 0)
+                        for row in old
+                        if row.get("judge_score") is not None
+                        or name != "judge_score"
+                    ),
+                    "run2": _mean(
+                        float(getter(row) or 0)
+                        for row in new
+                        if row.get("judge_score") is not None
+                        or name != "judge_score"
+                    ),
+                }
+            )
+    old_p3b = list(
+        (baseline_report.get("p3b") or {}).get("test_rows") or []
+    )
+    new_p3b = list((p3b or {}).get("test_rows") or [])
+    result.append(
+        {
+            "system": "P3b-S4",
+            "metric": "evidence_hit",
+            "run1": _mean(
+                row.get("evidence_hit")
+                for row in old_p3b
+                if row.get("system") == "S4"
+            ),
+            "run2": _mean(
+                row.get("evidence_hit")
+                for row in new_p3b
+                if row.get("system") == "S4"
+            ),
+        }
+    )
+    return result
+
+
+def run_agent_fix_evaluation(
+    structqa_datasets: Sequence[Mapping[str, Any]],
+    p3b_datasets: Sequence[Mapping[str, Any]],
+    baseline_report: Mapping[str, Any],
+    *,
+    backend: RetrievalBackend,
+    gateway: ModelGateway,
+    config: Config,
+    db: str,
+    output_dir: str,
+    cache_dir: str,
+    sample: int,
+    p3b_test_sample: int,
+    workers: int,
+    seed: int,
+    bootstrap_iterations: int,
+    dry_run: bool,
+) -> Dict[str, Any]:
+    estimate = estimate_agent_fix_tokens(baseline_report)
+    if dry_run:
+        return {
+            "dry_run": True,
+            "only_s3_s4": True,
+            "model": config.llm_model,
+            "agent_protocol": "json",
+            "sample": sample,
+            "p3b_test_sample": p3b_test_sample,
+            "token_estimate": estimate,
+        }
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "traces").mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    try:
+        if not gateway.llm_available:
+            raise QuotaExceeded("模型不可用或额度耗尽")
+        structqa = evaluate_structqa_systems(
+            structqa_datasets,
+            backend=backend,
+            gateway=gateway,
+            config=config,
+            db=db,
+            cache_dir=cache_dir,
+            output_dir=str(out),
+            sample=sample,
+            workers=workers,
+            seed=seed,
+            bootstrap_iterations=bootstrap_iterations,
+            selected_systems=("S3", "S4"),
+        )
+        baseline_threshold = float(
+            (baseline_report.get("p3b") or {})
+            .get("threshold_selection", {})
+            .get("selected_threshold", 0.0)
+        )
+        p3b = evaluate_p3b_single_point(
+            p3b_datasets,
+            backend=backend,
+            gateway=gateway,
+            config=config,
+            db=db,
+            cache_dir=cache_dir,
+            output_dir=str(out),
+            threshold_dev_sample=0,
+            test_sample=p3b_test_sample,
+            workers=workers,
+            seed=seed,
+            bootstrap_iterations=bootstrap_iterations,
+            agent_only=True,
+            threshold_override=baseline_threshold,
+        )
+    except Exception as exc:
+        if gateway.quota_exhausted or isinstance(
+            exc,
+            (QuotaExceeded, RequestFailure),
+        ):
+            path = _write_partial(
+                output_dir,
+                stage="agentfix",
+                reason=str(exc),
+                estimate=estimate,
+                calls=gateway.call_records,
+            )
+            raise QuotaExceeded("%s；PARTIAL=%s" % (exc, path))
+        raise
+    old_rows = list(
+        (baseline_report.get("structqa") or {}).get("rows") or []
+    )
+    kept_rows = [
+        row for row in old_rows if row.get("system") in {"S1", "S1-toc"}
+    ]
+    merged_rows = kept_rows + list(structqa["rows"])
+    old_p3b_rows = list(
+        (baseline_report.get("p3b") or {}).get("test_rows") or []
+    )
+    merged_p3b_rows = [
+        row for row in old_p3b_rows if row.get("system") == "S1"
+    ] + list(p3b["test_rows"])
+    p3b_summary = _summarize_p3b(merged_p3b_rows)
+    report = copy.deepcopy(dict(baseline_report))
+    report.update(
+        {
+            "created_at": datetime.datetime.now(
+                datetime.timezone.utc
+            ).isoformat(),
+            "status": "complete",
+            "agentfix": {
+                "description": (
+                    "修复 JSON 动作协议缺少参数 schema 和 finish 输出契约；"
+                    "仅重跑 S3/S4 与 P3b-S4。"
+                ),
+                "estimate": estimate,
+                "comparison": _agent_fix_comparison(
+                    baseline_report,
+                    merged_rows,
+                    p3b,
+                ),
+            },
+            "token_estimate_rerun": estimate,
+            "structqa": {
+                **structqa,
+                "rows": merged_rows,
+                "summary": _summarize_structqa(merged_rows),
+                "significance": _bootstrap_answer_systems(
+                    merged_rows,
+                    seed=seed,
+                    iterations=bootstrap_iterations,
+                ),
+            },
+            "p3b": {
+                **p3b,
+                "test_rows": merged_p3b_rows,
+                "summary": p3b_summary,
+                "significance": _p3b_bootstrap(
+                    merged_p3b_rows,
+                    seed=seed,
+                    iterations=bootstrap_iterations,
+                ),
+            },
+            "llm_failure_stats": _llm_failure_stats(gateway),
+            "cost": _cost(gateway, started),
+        }
+    )
+    report["failures"] = _select_failures(merged_rows)
+    report["unexpected"] = _unexpected_findings(report)
+    (out / "report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (out / "report.md").write_text(
+        render_structqa_report(report),
+        encoding="utf-8",
+    )
+    _write_per_query(
+        out / "per_query.jsonl",
+        merged_rows
+        + merged_p3b_rows
+        + list((report.get("rerank") or {}).get("rows") or []),
+    )
+    _write_call_log(
+        out / "llm_calls.jsonl",
+        list(gateway.call_records),
+    )
+    (out / "failures.md").write_text(
+        render_structqa_failures(report["failures"]),
+        encoding="utf-8",
+    )
+    return report
 
 
 def _prompt_cache_input_tokens(directory: str, model: str) -> int:
@@ -2205,6 +2521,30 @@ def render_structqa_report(report: Mapping[str, Any]) -> str:
         )
     )
     lines.append("")
+    if report.get("agentfix"):
+        lines.extend(
+            [
+                "## Agent 输出契约修复与重跑",
+                "",
+                "Run 1 的 JSON 动作提示未提供参数 schema，且 finish 只接受严格字段；"
+                "run 2 补齐 schema、容错 finish、TOC 引用和 search 参数别名。"
+                "S1、S1-toc、重排与 P3b-S1 保持 run 1 原值。",
+                "",
+                "| 系统 | 指标 | run 1 | run 2 |",
+                "|---|---|---:|---:|",
+            ]
+        )
+        for row in report["agentfix"]["comparison"]:
+            lines.append(
+                "| %s | %s | %.4f | %.4f |"
+                % (
+                    row["system"],
+                    row["metric"],
+                    row["run1"],
+                    row["run2"],
+                )
+            )
+        lines.append("")
     lines.extend(_render_rerank_table(report))
     if report.get("rerank_secondary"):
         secondary = report["rerank_secondary"]
@@ -2468,6 +2808,12 @@ def _write_partial(
         ],
         "llm_calls": list(calls),
     }
+    if stage == "agentfix":
+        payload["agentfix_note"] = (
+            "Run 1 的 JSON 动作提示未提供参数 schema，且 finish 只接受严格"
+            "字段；修复已在代码和离线测试中完成，但本次实时重跑因 HTTP 403 "
+            "额度耗尽停止。S1、S1-toc、重排和 P3b-S1 仍以 run 1 为准。"
+        )
     (out / "report.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -2480,7 +2826,19 @@ def _write_partial(
                 "- 中止阶段：%s" % stage,
                 "- 原因：%s" % reason,
                 "- 预计新增输入 token：%s"
-                % estimate.get("estimated_new_input_tokens"),
+                % (
+                    estimate.get("estimated_new_input_tokens")
+                    or estimate.get("estimated_input_tokens")
+                    or 0
+                ),
+                *(
+                    [
+                        "",
+                        payload["agentfix_note"],
+                    ]
+                    if stage == "agentfix"
+                    else []
+                ),
                 "",
                 "本文件不提供主表或结论；成功缓存已保留。",
                 "",
@@ -2518,8 +2876,30 @@ def run_structqa_evaluation(
     dry_run: bool,
     generation_model: str,
     only_rerank: bool = False,
+    only_s3_s4: bool = False,
+    baseline_report: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     started = time.monotonic()
+    if only_s3_s4:
+        if baseline_report is None:
+            raise ValueError("--only-s3-s4 需要 --baseline-report")
+        return run_agent_fix_evaluation(
+            structqa_datasets,
+            p3b_datasets,
+            baseline_report,
+            backend=backend,
+            gateway=gateway,
+            config=config,
+            db=db,
+            output_dir=output_dir,
+            cache_dir=cache_dir,
+            sample=sample,
+            p3b_test_sample=p3b_test_sample,
+            workers=workers,
+            seed=seed,
+            bootstrap_iterations=bootstrap_iterations,
+            dry_run=dry_run,
+        )
     estimate = estimate_p3d_tokens(
         structqa_datasets=structqa_datasets,
         p3b_datasets=p3b_datasets,
@@ -2843,6 +3223,8 @@ def structqa_eval_main(argv: Optional[Sequence[str]] = None) -> int:
     run.add_argument("--seed", type=int, default=20261209)
     run.add_argument("--dry-run", action="store_true")
     run.add_argument("--only-rerank", action="store_true")
+    run.add_argument("--only-s3-s4", action="store_true")
+    run.add_argument("--baseline-report")
     run.add_argument("--rerank-model")
     run.add_argument("--candidates", type=int)
     run.add_argument(
@@ -2951,6 +3333,11 @@ def structqa_eval_main(argv: Optional[Sequence[str]] = None) -> int:
             json.loads(Path(path).read_text(encoding="utf-8"))
             for path in args.dataset
         ]
+        baseline_report = (
+            json.loads(Path(args.baseline_report).read_text(encoding="utf-8"))
+            if args.baseline_report
+            else None
+        )
         report = run_structqa_evaluation(
             structqa_datasets,
             p3b_datasets,
@@ -2981,6 +3368,8 @@ def structqa_eval_main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             ),
             only_rerank=args.only_rerank,
+            only_s3_s4=args.only_s3_s4,
+            baseline_report=baseline_report,
         )
         if report.get("dry_run"):
             print(json.dumps(report, ensure_ascii=False, indent=2))
