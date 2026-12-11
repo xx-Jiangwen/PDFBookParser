@@ -229,6 +229,60 @@ class StructQAEvaluationTest(unittest.TestCase):
             )
             self.assertFalse(output.exists())
 
+    def test_tocnav_dry_run_skips_rerank_and_uses_empirical_budget(self):
+        baseline = {
+            "cost": {
+                "llm_input_tokens": 100000,
+                "llm_output_tokens": 20000,
+            },
+            "structqa": {"rows": []},
+        }
+
+        class NoCallGateway:
+            def __getattr__(self, name):
+                raise AssertionError("dry-run called gateway.%s" % name)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "tocnav"
+            result = run_structqa_evaluation(
+                [
+                    {
+                        "book_id": "book",
+                        "questions": [{"qid": "book:q1"}],
+                        "stats": {"type_counts": {"T1": 1}},
+                    }
+                ],
+                [{"book_id": "book", "questions": []}],
+                backend=StructureBackend(),
+                gateway=NoCallGateway(),
+                config=Config(llm_model="fake"),
+                db="unused",
+                output_dir=str(output),
+                cache_dir=str(Path(temporary) / "cache"),
+                sample=1,
+                workers=1,
+                seed=1,
+                bootstrap_iterations=1,
+                rerank_dev_sample=1,
+                rerank_test_sample=1,
+                threshold_dev_sample=1,
+                p3b_test_sample=1,
+                dry_run=True,
+                generation_model="generator",
+                baseline_report=baseline,
+                skip_rerank=True,
+            )
+            self.assertTrue(result["skip_rerank"])
+            self.assertEqual(
+                result["token_estimate"]["estimated_input_tokens"],
+                110000,
+            )
+            self.assertEqual(
+                result["token_estimate"]["estimated_rerank_tokens"],
+                0,
+            )
+            self.assertFalse(output.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

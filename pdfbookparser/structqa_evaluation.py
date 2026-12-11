@@ -270,6 +270,7 @@ def _run_rag_answer(
     usage = record.get("usage") or {}
     return {
         "system": system,
+        "model": config.llm_model,
         "answer": str(parsed.get("answer") or ""),
         "answerable": bool(parsed.get("answerable", False)),
         "citations": citations,
@@ -512,6 +513,7 @@ def _score_structqa_result(
         "split": question.get("split"),
         "type": question.get("type"),
         "system": system,
+        "model": result.get("model") or config.llm_model,
         "automatic_score": scores["automatic_score"],
         "scores": scores,
         "judge_score": judge_score,
@@ -705,6 +707,13 @@ def _summarize_structqa(
                 ]
                 metrics: Dict[str, Any] = {
                     "count": len(typed),
+                    "models": sorted(
+                        {
+                            str(row.get("model") or "")
+                            for row in typed
+                            if row.get("model")
+                        }
+                    ),
                     "automatic_score": _mean(
                         row["automatic_score"] for row in typed
                     ),
@@ -797,6 +806,13 @@ def _summarize_structqa(
                 "finish_repaired_rate": _mean(
                     row.get("finish_args_repaired") for row in selected
                 ),
+                "models": sorted(
+                    {
+                        str(row.get("model") or "")
+                        for row in selected
+                        if row.get("model")
+                    }
+                ),
                 "average_steps": _mean(
                     row["steps"] for row in selected
                 ),
@@ -830,6 +846,42 @@ def _summarize_structqa(
                 "by_type": by_type,
             }
     return summary
+
+
+def rescore_reference_s1_rows(
+    baseline_report: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Rescore run-1 S1/S1-toc rows with the current automatic scorer."""
+    model = str(
+        (baseline_report.get("provenance") or {}).get(
+            "answer_model",
+            "",
+        )
+    )
+    rows = []
+    for original in (baseline_report.get("structqa") or {}).get(
+        "rows",
+        [],
+    ):
+        if original.get("system") not in {"S1", "S1-toc"}:
+            continue
+        row = copy.deepcopy(dict(original))
+        question = row["question"]
+        result = row.get("result") or {}
+        scores = score_structqa_answer(
+            question,
+            answer=str(result.get("answer") or ""),
+            citations=result.get("citations") or [],
+        )
+        row["scores"] = scores
+        row["automatic_score"] = scores["automatic_score"]
+        row["model"] = row.get("model") or model
+        rows.append(row)
+    return {
+        "rows": rows,
+        "summary": _summarize_structqa(rows),
+        "source": "run-1 S1/S1-toc rows rescored with fixed automatic scorer",
+    }
 
 
 def _bootstrap_answer_systems(
@@ -1358,6 +1410,7 @@ def _p3b_rows(
                     "qid": question["qid"],
                     "split": split,
                     "system": system,
+                    "model": config.llm_model,
                     "evidence_hit": _evidence_hit(
                         result.get("citations") or [],
                         question,
@@ -1496,6 +1549,13 @@ def _summarize_p3b(
                 ),
                 "finish_repaired_rate": _mean(
                     row.get("finish_args_repaired") for row in selected
+                ),
+                "models": sorted(
+                    {
+                        str(row.get("model") or "")
+                        for row in selected
+                        if row.get("model")
+                    }
                 ),
                 "average_steps": _mean(
                     row["steps"] for row in selected
@@ -1677,6 +1737,38 @@ def estimate_agent_fix_tokens(
         ),
         "limit": 400000,
         "within_limit": observed + schema_overhead <= 400000,
+    }
+
+
+def estimate_tocnav_run_tokens(
+    baseline_report: Optional[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    if baseline_report is None:
+        return {
+            "estimated_input_tokens": 0,
+            "estimated_output_tokens": 0,
+            "estimated_rerank_tokens": 0,
+            "within_limit": False,
+            "estimate_method": (
+                "需要 --baseline-report 以复用上一轮实际 token 成本"
+            ),
+        }
+    cost = baseline_report.get("cost") or {}
+    observed_input = int(cost.get("llm_input_tokens") or 0)
+    observed_output = int(cost.get("llm_output_tokens") or 0)
+    estimated_input = int(round(observed_input * 1.10))
+    return {
+        "estimated_input_tokens": estimated_input,
+        "estimated_output_tokens": observed_output,
+        "estimated_rerank_tokens": 0,
+        "observed_baseline_input_tokens": observed_input,
+        "observed_baseline_output_tokens": observed_output,
+        "estimate_method": (
+            "上一轮实际 LLM 输入增加 10% 目录导航/扩展开销；"
+            "重排跳过，因此重排估算为 0"
+        ),
+        "limit": 400000,
+        "within_limit": estimated_input <= 400000,
     }
 
 
@@ -2227,6 +2319,7 @@ def _run_rerank_only(
         "sample": base["sample"],
         "rerank": rerank,
         "cost": _cost(gateway, started),
+        "navigation_checks": _navigation_checks(rows),
     }
     lines = [
         "# P3d 重排单独评测",
@@ -2307,16 +2400,17 @@ def _render_system_table(report: Mapping[str, Any]) -> List[str]:
     lines = [
         "## D4 结构问答主表",
         "",
-        "| 系统 | 范围 | 题数 | 自动分 | 证据召回 | 判官分/2 | verified | forced finish | 平均步数 | 输入 token | P50 | P95 |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| 系统 | 模型 | 范围 | 题数 | 自动分 | 证据召回 | 判官分/2 | verified | forced finish | repaired finish | 平均步数 | 输入 token | P50 | P95 |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for system in SYSTEMS:
         for scope in sorted(summary.get(system, {})):
             row = summary[system][scope]
             lines.append(
-                "| %s | %s | %d | %.4f | %.4f | %s | %.4f | %.4f | %.2f | %d | %.1f | %.1f |"
+                "| %s | %s | %s | %d | %.4f | %.4f | %s | %.4f | %.4f | %.4f | %.2f | %d | %.1f | %.1f |"
                 % (
                     system,
+                    ", ".join(row.get("models") or []),
                     scope,
                     row["count"],
                     row["automatic_score"],
@@ -2328,6 +2422,7 @@ def _render_system_table(report: Mapping[str, Any]) -> List[str]:
                     ),
                     row["verified_rate"],
                     row["forced_finish_rate"],
+                    row["finish_repaired_rate"],
                     row["average_steps"],
                     row["input_tokens"],
                     row["p50_ms"],
@@ -2339,8 +2434,8 @@ def _render_system_table(report: Mapping[str, Any]) -> List[str]:
             "",
             "### 按题型",
             "",
-            "| 系统 | 范围 | 类型 | 题数 | 自动分 | 证据召回 | 判官分 | 专项指标 |",
-            "|---|---|---|---:|---:|---:|---:|---|",
+            "| 系统 | 模型 | 范围 | 类型 | 题数 | 自动分 | 证据召回 | 判官分 | 专项指标 |",
+            "|---|---|---|---|---:|---:|---:|---:|---|",
         ]
     )
     for system in SYSTEMS:
@@ -2362,9 +2457,10 @@ def _render_system_table(report: Mapping[str, Any]) -> List[str]:
                     if key in row:
                         detail[key] = row[key]
                 lines.append(
-                    "| %s | %s | %s | %d | %.4f | %.4f | %s | `%s` |"
+                    "| %s | %s | %s | %s | %d | %.4f | %.4f | %s | `%s` |"
                     % (
                         system,
+                        ", ".join(row.get("models") or []),
                         scope,
                         qtype,
                         row["count"],
@@ -2447,7 +2543,13 @@ def render_structqa_report(report: Mapping[str, Any]) -> str:
         % (report["sample"], report["p3b_test_sample"]),
         "- 预计新增输入 token：%s；实际 LLM 输入 token：%s"
         % (
-            report["token_estimate"]["estimated_new_input_tokens"],
+            report["token_estimate"].get(
+                "estimated_new_input_tokens",
+                report["token_estimate"].get(
+                    "estimated_input_tokens",
+                    0,
+                ),
+            ),
             report["cost"]["llm_input_tokens"],
         ),
         "- LLM 记录调用 %d 次，失败 %d 次，失败率 %.4f"
@@ -2545,6 +2647,77 @@ def render_structqa_report(report: Mapping[str, Any]) -> str:
                 )
             )
         lines.append("")
+    if report.get("navigation_checks"):
+        lines.extend(
+            [
+                "### TOC 导航定点检查",
+                "",
+                "| qid | 系统 | 自动分 | 证据召回 | answerable | steps | forced | trace |",
+                "|---|---|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+        for row in report["navigation_checks"]:
+            lines.append(
+                "| %s | %s | %.4f | %.4f | %s | %d | %s | %s |"
+                % (
+                    row["qid"],
+                    row["system"],
+                    float(row["automatic_score"] or 0),
+                    float(row["evidence_recall"] or 0),
+                    row["answerable"],
+                    int(row["steps"] or 0),
+                    row["forced_finish"],
+                    row["trace_path"],
+                )
+            )
+        lines.append("")
+    if report.get("postfix_comparison"):
+        lines.extend(
+            [
+                "### 与上一版 post-fix 结果比较",
+                "",
+                "| 系统 | 指标 | 上一版 | 本轮 | 差值 |",
+                "|---|---|---:|---:|---:|",
+            ]
+        )
+        for row in report["postfix_comparison"]:
+            lines.append(
+                "| %s | %s | %.4f | %.4f | %+.4f |"
+                % (
+                    row["system"],
+                    row["metric"],
+                    row["previous"],
+                    row["current"],
+                    row["current"] - row["previous"],
+                )
+            )
+        lines.append("")
+    if report.get("reference_rescored"):
+        lines.extend(
+            [
+                "### 固定评分器重算的 run-1 参考线",
+                "",
+                "| 系统 | 模型 | 范围 | n | 自动分 | 证据召回 |",
+                "|---|---|---|---:|---:|---:|",
+            ]
+        )
+        for system in ("S1", "S1-toc"):
+            for scope in sorted(
+                report["reference_rescored"]["summary"].get(system, {})
+            ):
+                row = report["reference_rescored"]["summary"][system][scope]
+                lines.append(
+                    "| %s | %s | %s | %d | %.4f | %.4f |"
+                    % (
+                        system,
+                        ", ".join(row.get("models") or []),
+                        scope,
+                        row["count"],
+                        row["automatic_score"],
+                        row["evidence_recall"],
+                    )
+                )
+        lines.append("")
     lines.extend(_render_rerank_table(report))
     if report.get("rerank_secondary"):
         secondary = report["rerank_secondary"]
@@ -2574,17 +2747,18 @@ def render_structqa_report(report: Mapping[str, Any]) -> str:
         [
             "## P3b 单点问题无退化检查",
             "",
-            "| 系统 | 范围 | 题数 | 证据命中 | answerable | 升级率 | 规则直走率 | 平均步数 | P50 | P95 |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| 系统 | 模型 | 范围 | 题数 | 证据命中 | answerable | 升级率 | 规则直走率 | 平均步数 | P50 | P95 |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for system in ("S1", "S4"):
         for scope in sorted(p3b_summary.get(system, {})):
             row = p3b_summary[system][scope]
             lines.append(
-                "| %s | %s | %d | %.4f | %.4f | %.4f | %.4f | %.2f | %.1f | %.1f |"
+                "| %s | %s | %s | %d | %.4f | %.4f | %.4f | %.4f | %.2f | %.1f | %.1f |"
                 % (
                     system,
+                    ", ".join(row.get("models") or []),
                     scope,
                     row["count"],
                     row["evidence_hit"],
@@ -2787,6 +2961,41 @@ def _unexpected_findings(report: Mapping[str, Any]) -> List[str]:
     return findings
 
 
+def _navigation_checks(
+    rows: Sequence[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    result = []
+    for qid in ("physics-1:q0007", "physics-1:q0021"):
+        for system in ("S3", "S4"):
+            row = next(
+                (
+                    item
+                    for item in rows
+                    if item.get("qid") == qid
+                    and item.get("system") == system
+                ),
+                None,
+            )
+            if row is None:
+                continue
+            result.append(
+                {
+                    "qid": qid,
+                    "system": system,
+                    "automatic_score": row.get("automatic_score"),
+                    "evidence_recall": (
+                        row.get("scores") or {}
+                    ).get("evidence_recall"),
+                    "answerable": bool(row.get("answerable")),
+                    "steps": row.get("steps"),
+                    "forced_finish": bool(row.get("forced_finish")),
+                    "answer": row.get("result", {}).get("answer"),
+                    "trace_path": row.get("trace_path"),
+                }
+            )
+    return result
+
+
 def _write_partial(
     output_dir: str,
     *,
@@ -2878,6 +3087,7 @@ def run_structqa_evaluation(
     only_rerank: bool = False,
     only_s3_s4: bool = False,
     baseline_report: Optional[Mapping[str, Any]] = None,
+    skip_rerank: bool = False,
 ) -> Dict[str, Any]:
     started = time.monotonic()
     if only_s3_s4:
@@ -2900,18 +3110,22 @@ def run_structqa_evaluation(
             bootstrap_iterations=bootstrap_iterations,
             dry_run=dry_run,
         )
-    estimate = estimate_p3d_tokens(
-        structqa_datasets=structqa_datasets,
-        p3b_datasets=p3b_datasets,
-        backend=backend,
-        config=config,
-        generation_model=generation_model,
-        cache_dir=cache_dir,
-        sample=sample,
-        rerank_dev_sample=rerank_dev_sample,
-        rerank_test_sample=rerank_test_sample,
-        threshold_dev_sample=threshold_dev_sample,
-        p3b_test_sample=p3b_test_sample,
+    estimate = (
+        estimate_tocnav_run_tokens(baseline_report)
+        if skip_rerank
+        else estimate_p3d_tokens(
+            structqa_datasets=structqa_datasets,
+            p3b_datasets=p3b_datasets,
+            backend=backend,
+            config=config,
+            generation_model=generation_model,
+            cache_dir=cache_dir,
+            sample=sample,
+            rerank_dev_sample=rerank_dev_sample,
+            rerank_test_sample=rerank_test_sample,
+            threshold_dev_sample=threshold_dev_sample,
+            p3b_test_sample=p3b_test_sample,
+        )
     )
     if only_rerank:
         return _run_rerank_only(
@@ -2937,6 +3151,7 @@ def run_structqa_evaluation(
             "sample": sample,
             "p3b_test_sample": p3b_test_sample,
             "token_estimate": estimate,
+            "skip_rerank": skip_rerank,
         }
     for dataset in structqa_datasets:
         if not dataset.get("questions"):
@@ -2956,9 +3171,18 @@ def run_structqa_evaluation(
     try:
         if not gateway.llm_available:
             raise QuotaExceeded("模型不可用或额度耗尽")
-        rerank_probe = probe_rerank(
-            gateway,
-            cache_dir=config.rerank_cache_dir,
+        rerank_probe = (
+            {
+                "model": config.rerank_model,
+                "supported": True,
+                "skipped": True,
+                "reason": "--skip-rerank",
+            }
+            if skip_rerank
+            else probe_rerank(
+                gateway,
+                cache_dir=config.rerank_cache_dir,
+            )
         )
         streaming_transport = (
             config.llm_stream is True
@@ -2977,17 +3201,32 @@ def run_structqa_evaluation(
             else probe_native_tools(gateway)
         )
         stage = "rerank"
-        rerank = evaluate_reranking(
-            p3b_datasets,
-            backend=backend,
-            gateway=gateway,
-            config=config,
-            db=db,
-            seed=seed,
-            bootstrap_iterations=bootstrap_iterations,
-            dev_sample=rerank_dev_sample,
-            test_sample=rerank_test_sample,
-        )
+        if skip_rerank:
+            rerank = copy.deepcopy(
+                (baseline_report or {}).get("rerank") or {
+                    "rows": [],
+                    "aggregate": {},
+                    "significance": [],
+                    "decision": {
+                        "statement": "本轮跳过重排，沿用上一轮结论。",
+                        "default_mode": config.retrieval_default_mode,
+                    },
+                }
+            )
+            rerank_skipped = True
+        else:
+            rerank = evaluate_reranking(
+                p3b_datasets,
+                backend=backend,
+                gateway=gateway,
+                config=config,
+                db=db,
+                seed=seed,
+                bootstrap_iterations=bootstrap_iterations,
+                dev_sample=rerank_dev_sample,
+                test_sample=rerank_test_sample,
+            )
+            rerank_skipped = False
         stage = "structqa"
         structqa = evaluate_structqa_systems(
             structqa_datasets,
@@ -3021,7 +3260,9 @@ def run_structqa_evaluation(
             db=db,
             cache_dir=cache_dir,
             output_dir=str(out),
-            threshold_dev_sample=threshold_dev_sample,
+            threshold_dev_sample=(
+                0 if skip_rerank else threshold_dev_sample
+            ),
             test_sample=p3b_test_sample,
             workers=workers,
             seed=seed,
@@ -3091,12 +3332,22 @@ def run_structqa_evaluation(
         "llm_timeout_seconds": config.llm_timeout,
         "llm_failure_stats": _llm_failure_stats(gateway),
         "token_estimate": estimate,
+        "skip_rerank": skip_rerank,
+        "rerank_skipped": rerank_skipped,
+        "rerank_reused_from": (
+            "baseline report" if skip_rerank else None
+        ),
         "rerank_probe": rerank_probe,
         "tools_probe": tools_probe,
         "datasets": dataset_info,
         "rerank": rerank,
         "structqa": structqa,
         "p3b": p3b,
+        "reference_rescored": (
+            rescore_reference_s1_rows(baseline_report)
+            if baseline_report is not None
+            else None
+        ),
         "failures": failures,
         "cost": _cost(gateway, started),
     }
@@ -3225,6 +3476,7 @@ def structqa_eval_main(argv: Optional[Sequence[str]] = None) -> int:
     run.add_argument("--only-rerank", action="store_true")
     run.add_argument("--only-s3-s4", action="store_true")
     run.add_argument("--baseline-report")
+    run.add_argument("--skip-rerank", action="store_true")
     run.add_argument("--rerank-model")
     run.add_argument("--candidates", type=int)
     run.add_argument(
@@ -3370,6 +3622,7 @@ def structqa_eval_main(argv: Optional[Sequence[str]] = None) -> int:
             only_rerank=args.only_rerank,
             only_s3_s4=args.only_s3_s4,
             baseline_report=baseline_report,
+            skip_rerank=args.skip_rerank,
         )
         if report.get("dry_run"):
             print(json.dumps(report, ensure_ascii=False, indent=2))
