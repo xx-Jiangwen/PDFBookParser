@@ -401,6 +401,10 @@ python3 -m pdfbookparser eval structqa run \
 | S4 | 0.2833 | 0.1667 | 2.0000 | 2.25 |
 
 S3/S4 的判官分高但确定性证据召回低，说明答案表达完整、引用定位并不可靠。
+后续审查发现 run 1 的该结论受 JSON 动作协议缺失 schema、严格 finish
+解码丢弃目录答案与 `reference/quote` 引用的影响，代码已修复并加测试；
+S3/S4 重跑因 qwen3.7-plus 额度 HTTP 403 中止，新的 PARTIAL 报告不替换
+上述 run 1 数字，也不能再把它们解释为 Agent 在结构题上更差。
 P3b 单点测试上 S1/S4 证据命中均为 0.9167，S4 升级率 0.0833。最终
 `qwen3-rerank` 将测试集节 R@3 从 0.9500 提到 1.0000、MRR@10 从
 0.8750 提到 0.9750，因此默认检索模式改为 `hybrid_rerank`。早期
