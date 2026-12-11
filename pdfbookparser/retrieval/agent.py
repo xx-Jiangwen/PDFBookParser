@@ -152,9 +152,19 @@ FINISH_TOOL = next(
     for tool in TOOLS
     if tool["function"]["name"] == "finish"
 )
+_TOOL_SCHEMAS = {
+    tool["function"]["name"]: tool["function"]["parameters"]
+    for tool in TOOLS
+}
+_JSON_TOOL_SCHEMA_TEXT = json.dumps(
+    _TOOL_SCHEMAS,
+    ensure_ascii=False,
+    separators=(",", ":"),
+)
 _TOOL_SCHEMA_TOKENS = estimate_tokens(
     json.dumps(TOOLS, ensure_ascii=False)
 )
+_JSON_TOOL_SCHEMA_TOKENS = estimate_tokens(_JSON_TOOL_SCHEMA_TEXT)
 
 
 def _normalize_text(value: str) -> str:
@@ -194,6 +204,16 @@ def verify_citation(
                 "page_in_node": False,
                 "coverage": 0.0,
                 "reason": "节点不存在",
+            }
+        )
+        return result
+    if citation.get("source") == "toc":
+        result.update(
+            {
+                "status": "verified",
+                "page_in_node": True,
+                "coverage": 1.0,
+                "reason": "目录节点存在",
             }
         )
         return result
@@ -291,6 +311,7 @@ class RetrievalAgent:
         self._trace_handle = None
         self.route_decision = "direct"
         self.route_reason = ""
+        self.used_actions = set()
 
     def ask(
         self,
@@ -309,6 +330,7 @@ class RetrievalAgent:
                 "type": "route_decision",
                 "route_decision": route_decision,
                 "route_reason": route_reason,
+                "evidence_nodes": sorted(self.evidence),
             }
         )
         protocol = self.protocol
@@ -565,7 +587,7 @@ class RetrievalAgent:
         if protocol in {"auto", "tools"}:
             tokens += _TOOL_SCHEMA_TOKENS
         else:
-            tokens += 400
+            tokens += _JSON_TOOL_SCHEMA_TOKENS
         return tokens
 
     def _forced_finish_messages(
@@ -697,7 +719,15 @@ class RetrievalAgent:
                 json_messages[0]["content"]
                 + "\n每步只输出 JSON：{\"thought\":\"...\",\"action\":\"工具名\","
                 "\"args\":{...}}。工具名只能是 get_toc、route、search、"
-                "read_section、finish。"
+                "read_section、finish。参数必须严格遵循以下 JSON Schema："
+                + _JSON_TOOL_SCHEMA_TEXT
+                + "\n结构题（某节包含哪些子节、某节在哪一章、从第几页开始、"
+                "某章有几节等）可直接使用 get_toc 的观察回答，并在 finish "
+                "中引用目录 node_id；finish 字段固定为 "
+                "answer、answerable、citations，引用元素包含 "
+                "node_id、page_start、page_end、quote。目录结构引用可使用 "
+                "{\"source\":\"toc\",\"node_id\":\"...\"}。search 的参数名是 "
+                "query；同时兼容 keyword/q。"
             ),
         }
         parsed = self.gateway._chat_json(
@@ -755,8 +785,12 @@ class RetrievalAgent:
         question: str,
         book_id: Optional[str],
     ) -> Any:
+        if action in {"get_toc", "route", "search", "read_section"}:
+            self.used_actions.add(action)
         if action == "get_toc":
-            selected_book = str(args.get("book_id") or book_id or "")
+            selected_book = str(
+                args.get("book_id") or args.get("book") or book_id or ""
+            )
             if not selected_book:
                 return {"error": "get_toc 需要 book_id"}
             depth = args.get("depth")
@@ -771,7 +805,9 @@ class RetrievalAgent:
                 "toc_tokens": estimate_tokens(compact),
             }
         if action == "route":
-            selected_book = str(args.get("book_id") or book_id or "")
+            selected_book = str(
+                args.get("book_id") or args.get("book") or book_id or ""
+            )
             if not selected_book:
                 return {"error": "route 需要 book_id"}
             result = route(
@@ -784,8 +820,15 @@ class RetrievalAgent:
             )
             return result.to_dict()
         if action == "search":
-            query = str(args.get("query") or question)
-            selected_book = str(args.get("book_id") or book_id or "")
+            query = str(
+                args.get("query")
+                or args.get("keyword")
+                or args.get("q")
+                or question
+            )
+            selected_book = str(
+                args.get("book_id") or args.get("book") or book_id or ""
+            )
             node_ids = [
                 str(value)
                 for value in args.get("node_ids") or []
@@ -972,14 +1015,16 @@ class RetrievalAgent:
         forced: bool,
         step: int,
     ) -> Dict[str, Any]:
-        answer = str(args.get("answer") or "").strip()
-        answerable = bool(args.get("answerable", False))
-        citations = [
-            item
-            for item in args.get("citations") or []
-            if isinstance(item, dict)
-        ]
-        if not self.evidence:
+        normalized, repaired, repair_fields = self._normalize_finish_args(args)
+        answer = normalized["answer"]
+        answerable = normalized["answerable"]
+        citations = normalized["citations"]
+        used_toc = "get_toc" in self.used_actions
+        used_body = bool(
+            self.evidence
+            or {"search", "read_section"} & self.used_actions
+        )
+        if not used_toc and not used_body:
             answerable = False
             answer = "没有检索到足以回答问题的正文证据。"
             citations = []
@@ -994,7 +1039,98 @@ class RetrievalAgent:
             "citations": verified,
             "forced_finish": forced,
             "finish_step": step,
+            "finish_args_repaired": repaired,
+            "finish_repaired_fields": repair_fields,
+            "evidence_nodes": sorted(self.evidence),
         }
+
+    def _normalize_finish_args(
+        self,
+        args: Mapping[str, Any],
+    ) -> Tuple[Dict[str, Any], bool, List[str]]:
+        answer = str(args.get("answer") or "").strip()
+        repaired_fields = []
+        raw_citations = (
+            args.get("citations")
+            if "citations" in args
+            else (
+                args.get("references")
+                if "references" in args
+                else args.get("citation")
+            )
+        )
+        if raw_citations is None:
+            raw_citations = []
+        if "citations" not in args:
+            repaired_fields.append("citations")
+        if isinstance(raw_citations, (str, dict)):
+            raw_citations = [raw_citations]
+        citations = []
+        for item in raw_citations:
+            if isinstance(item, str):
+                citations.append(
+                    {"node_id": item, "source": "toc"}
+                )
+                repaired_fields.append("citation_node_string")
+                continue
+            if not isinstance(item, dict):
+                continue
+            citation = dict(item)
+            if not citation.get("node_id"):
+                node_id = (
+                    citation.get("reference")
+                    or citation.get("node")
+                )
+                if node_id:
+                    citation["node_id"] = str(node_id)
+                    repaired_fields.append("citation_node_id")
+            citations.append(citation)
+        if not citations:
+            reference = (
+                args.get("reference")
+                or args.get("node_id")
+                or args.get("node")
+            )
+            quote = args.get("quote")
+            if reference or quote:
+                citation = {}
+                if reference:
+                    citation["node_id"] = str(reference)
+                if quote:
+                    citation["quote"] = str(quote)
+                if citation:
+                    citations.append(citation)
+                    repaired_fields.append("top_level_citation")
+        for citation in citations:
+            node_id = str(citation.get("node_id") or "")
+            node = self.backend.get_node(node_id) if node_id else None
+            if node is not None:
+                if citation.get("page_start") is None:
+                    citation["page_start"] = node.get("page_start")
+                    repaired_fields.append("page_start")
+                if citation.get("page_end") is None:
+                    citation["page_end"] = node.get("page_end")
+                    repaired_fields.append("page_end")
+            if not citation.get("quote"):
+                citation["source"] = str(
+                    citation.get("source") or "toc"
+                )
+        if "answerable" in args:
+            answerable = bool(args.get("answerable"))
+        else:
+            answerable = bool(answer) and bool(
+                "get_toc" in self.used_actions or self.evidence
+            )
+            repaired_fields.append("answerable")
+        return (
+            {
+                "answer": answer,
+                "answerable": answerable,
+                "citations": citations,
+            },
+            bool(repaired_fields),
+            sorted(set(repaired_fields)),
+        )
 
     def _forced_finish(
         self,
@@ -1042,7 +1178,15 @@ class RetrievalAgent:
                     json_messages[0]["content"]
                     + "\n只输出 JSON：{\"action\":\"finish\",\"args\":{"
                     "\"answer\":\"...\",\"answerable\":true,"
-                    "\"citations\":[...]}}。"
+                    "\"citations\":[{\"node_id\":\"...\","
+                    "\"page_start\":1,\"page_end\":1,\"quote\":\"...\"}]}}。"
+                    "目录结构题可引用 {\"source\":\"toc\","
+                    "\"node_id\":\"...\"}。参数 Schema："
+                    + json.dumps(
+                        FINISH_TOOL["function"]["parameters"],
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
                 ),
             }
             parsed = self.gateway._chat_json(
@@ -1069,6 +1213,9 @@ class RetrievalAgent:
                 "finish_step": step,
                 "finish_reason": reason,
                 "finish_protocol": protocol,
+                "finish_args_repaired": False,
+                "finish_repaired_fields": [],
+                "evidence_nodes": sorted(self.evidence),
             }
         else:
             result = self._finish(args, forced=True, step=step)
