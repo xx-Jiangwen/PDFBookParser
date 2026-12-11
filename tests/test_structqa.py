@@ -158,6 +158,45 @@ class StructQATest(unittest.TestCase):
         self.assertIn(3.0, extract_numbers("共有三节"))
         self.assertIn(12.0, extract_numbers("第十二节"))
 
+    def test_negative_subsection_answers_override_title_mentions(self):
+        t1 = {
+            "type": "T1",
+            "gold": {
+                "titles": ["重力", "弹力"],
+                "known_titles": ["重力", "弹力"],
+                "node_id": "book:1",
+                "page_start": 2,
+            },
+        }
+        wrong = score_structqa_answer(
+            t1,
+            answer="重力和弹力都提到了，但这一节没有小节。",
+            citations=[],
+        )
+        self.assertEqual(wrong["t1_f1"], 0.0)
+        correct = score_structqa_answer(
+            t1,
+            answer="本节包括重力和弹力。",
+            citations=[],
+        )
+        self.assertEqual(correct["t1_f1"], 1.0)
+        t3 = {
+            "type": "T3",
+            "gold": {
+                "count": 3,
+                "node_id": "book:1",
+                "page_start": 2,
+            },
+        }
+        self.assertEqual(
+            score_structqa_answer(
+                t3,
+                answer="共有三节，但没有小节。",
+                citations=[],
+            )["automatic_score"],
+            0.0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
