@@ -33,6 +33,11 @@ _HAN_RE = re.compile(r"[\u3400-\u9fff]")
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 _CN_NUMBER_RE = re.compile(r"[零〇一二三四五六七八九十百两]+")
 _PAGE_RE = re.compile(r"(?:PDF\s*)?第?\s*(\d+)\s*页", re.IGNORECASE)
+_NEGATIVE_SUBSECTION_RE = re.compile(
+    r"(?:没有|无|不含|不包含)(?:任何)?(?:直接)?(?:子节|小节)"
+    r"|未列出(?:任何)?(?:子节|小节)"
+    r"|(?:子节|小节)(?:数量)?(?:为|是)?\s*(?:0|零)(?:个|节)?"
+)
 _TRIVIAL_TITLE_RE = re.compile(
     r"^(?:[A-D]\s*组|做一做|章小结|研究方法|实验工具|整理与提升|【例题)",
     re.IGNORECASE,
@@ -1015,6 +1020,18 @@ def score_structqa_answer(
         "evidence_recall": 0.0,
     }
     if qtype == "T1":
+        if _NEGATIVE_SUBSECTION_RE.search(answer or ""):
+            result.update(
+                {
+                    "t1_f1": 0.0,
+                    "t1_precision": 0.0,
+                    "t1_recall": 0.0,
+                    "negative_subsection_claim": True,
+                    "automatic_score": 0.0,
+                    "evidence_recall": 0.0,
+                }
+            )
+            return result
         titles = [str(value) for value in gold.get("titles") or []]
         gold_set = {
             normalize_title(_TITLE_NUMBER_RE.sub("", value))
@@ -1094,6 +1111,16 @@ def score_structqa_answer(
         )
         return result
     if qtype == "T3":
+        if _NEGATIVE_SUBSECTION_RE.search(answer or ""):
+            result.update(
+                {
+                    "count_exact": False,
+                    "negative_subsection_claim": True,
+                    "automatic_score": 0.0,
+                    "evidence_recall": 0.0,
+                }
+            )
+            return result
         expected = float(gold.get("count") or 0)
         exact = any(value == expected for value in extract_numbers(answer))
         result.update(

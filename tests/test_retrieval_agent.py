@@ -244,6 +244,8 @@ class AgentProtocolTest(AgentTestBase):
             '"page_start"',
             '"page_end"',
             "结构题",
+            "逐层展开相关子树",
+            "缩进直接位于某节下一级的行就是它的直接子节",
         ):
             self.assertIn(fragment, prompt)
         self.assertTrue(result["answerable"])

@@ -4,8 +4,11 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from pdfbookparser.config import Config
+from pdfbookparser.llm import ModelGateway
+from pdfbookparser.retrieval.agent import RetrievalAgent
 from pdfbookparser.retrieval.indexer import index_document
 from pdfbookparser.retrieval.router import (
     RouterCache,
@@ -61,6 +64,59 @@ class FakeTocBackend:
 
     def get_all_nodes(self, book_ids=None):
         return self.nodes
+
+
+class TocOutlineTest(unittest.TestCase):
+    def test_outline_uses_title_indentation_and_no_ancestor_path(self):
+        outline = compact_toc(
+            FakeTocBackend(),
+            "book",
+            outline=True,
+            include_child_count=True,
+        )
+        lines = outline.splitlines()
+        self.assertEqual(
+            lines[0],
+            "book:1 | 第一章 力学 | 1-20 | children=1",
+        )
+        self.assertEqual(
+            lines[1],
+            "book:1:1 |   牛顿定律 | 2-8 | children=0",
+        )
+        self.assertNotIn("第一章 力学 > 牛顿定律", outline)
+
+    def test_agent_toc_budget_and_subtree_instructions(self):
+        config = Config(llm_model="fake", agent_toc_chars=1000)
+        gateway = ModelGateway(config)
+        agent = RetrievalAgent(
+            db="unused",
+            backend=FakeTocBackend(),
+            gateway=gateway,
+            config=config,
+        )
+        full = "node | root | 1-1"
+        fallback = "node | root | 1-1 | children=1"
+        with patch(
+            "pdfbookparser.retrieval.agent.compact_toc",
+            side_effect=[full * 1000, fallback],
+        ):
+            result = agent._toc_observation("book")
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["shown_depth"], 2)
+        self.assertIn(
+            "目录过长，只显示到第 2 层；用 get_toc(node_id=<节点>) 展开该子树",
+            result["toc"],
+        )
+        with patch(
+            "pdfbookparser.retrieval.agent.compact_toc",
+            return_value=(
+                "book:1:1 | 牛顿定律 | 2-8\n"
+                "book:1:1:1 |   惯性 | 3-4"
+            ),
+        ):
+            subtree = agent._toc_observation("book", node_id="book:1:1")
+        self.assertFalse(subtree["truncated"])
+        self.assertIn("book:1:1:1 |   惯性", subtree["toc"])
 
 
 class FakeRouterGateway:

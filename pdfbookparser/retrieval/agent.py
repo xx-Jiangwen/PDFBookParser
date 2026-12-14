@@ -28,13 +28,20 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_toc",
-            "description": "查看紧凑目录；可只展开一个子树。",
+            "description": (
+                "查看目录 outline；浅层通常到第 2 层，"
+                "可用 node_id 逐层展开子树。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "book_id": {"type": "string"},
                     "node_id": {"type": "string"},
-                    "depth": {"type": "integer", "minimum": 1},
+                    "depth": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "相对深度；省略时浅目录默认 2 层",
+                    },
                 },
                 "required": ["book_id"],
             },
@@ -387,9 +394,14 @@ class RetrievalAgent:
                 break
             step_started = time.monotonic()
             observation = self._run_tool(action, args, question=question, book_id=book_id)
-            clipped = _clip(
-                json.dumps(observation, ensure_ascii=False),
-                self.config.agent_observation_chars,
+            serialized = json.dumps(observation, ensure_ascii=False)
+            clipped = (
+                serialized
+                if action == "get_toc"
+                else _clip(
+                    serialized,
+                    self.config.agent_observation_chars,
+                )
             )
             assistant_message = call_record.get("assistant_message")
             tool_call_id = call_record.get("tool_call_id")
@@ -562,6 +574,10 @@ class RetrievalAgent:
             "你是书籍检索 Agent。先看目录，再选择章节、检索和阅读，最后给出可核对答案。"
             "只能依据观察中的正文作答；没有证据必须拒答。回答必须调用 finish。"
             "引用 quote 必须逐字来自所引节点和页码范围。"
+            "结构题（某节包含哪些子节、某节在哪一章、起始页、子节数量、"
+            "词语首次出现位置）应先调用 get_toc 查看浅层目录，再用返回的 "
+            "node_id 逐层展开相关子树；目录被截断不代表没有内容，不得据此"
+            "回答“没有”。缩进直接位于某节下一级的行就是它的直接子节。"
             "已读证据表如下，不要重复读取同一范围：\n%s"
             % self._evidence_table()
         )
@@ -793,17 +809,11 @@ class RetrievalAgent:
             )
             if not selected_book:
                 return {"error": "get_toc 需要 book_id"}
-            depth = args.get("depth")
-            compact = compact_toc(
-                self.backend,
+            return self._toc_observation(
                 selected_book,
                 node_id=args.get("node_id"),
-                max_level=int(depth) if depth is not None else None,
+                depth=args.get("depth"),
             )
-            return {
-                "toc": compact,
-                "toc_tokens": estimate_tokens(compact),
-            }
         if action == "route":
             selected_book = str(
                 args.get("book_id") or args.get("book") or book_id or ""
@@ -896,6 +906,86 @@ class RetrievalAgent:
         if action == "finish":
             return {"error": "finish 必须由主循环处理"}
         return {"error": "未知动作：%s" % action}
+
+    def _toc_observation(
+        self,
+        book_id: str,
+        *,
+        node_id: Optional[str] = None,
+        depth: Any = None,
+    ) -> Dict[str, Any]:
+        budget = max(1000, int(self.config.agent_toc_chars))
+        requested_depth = (
+            max(1, int(depth)) if depth is not None else None
+        )
+        full_depth = requested_depth
+        full = compact_toc(
+            self.backend,
+            book_id,
+            node_id=node_id,
+            max_level=full_depth,
+            outline=True,
+            relative_level=bool(node_id),
+        )
+        if len(full) <= budget:
+            return {
+                "toc": full,
+                "toc_tokens": estimate_tokens(full),
+                "truncated": False,
+                "shown_depth": full_depth,
+            }
+
+        fallback_depth = requested_depth or 2
+        candidates = sorted(
+            {fallback_depth, 1},
+            reverse=True,
+        )
+        for shown_depth in candidates:
+            note = (
+                "目录过长，只显示到第 %d 层；"
+                "用 get_toc(node_id=<节点>) 展开该子树"
+                % shown_depth
+            )
+            content_budget = max(0, budget - len(note) - 1)
+            outline = compact_toc(
+                self.backend,
+                book_id,
+                node_id=node_id,
+                max_level=shown_depth,
+                outline=True,
+                relative_level=bool(node_id),
+                include_child_count=True,
+            )
+            if len(outline) <= content_budget:
+                toc = outline + "\n" + note
+                return {
+                    "toc": toc,
+                    "toc_tokens": estimate_tokens(toc),
+                    "truncated": True,
+                    "shown_depth": shown_depth,
+                }
+        # Extremely wide level-1 TOCs still must be cut only between lines.
+        note_depth = 1
+        note = (
+            "目录过长，只显示到第 %d 层；"
+            "用 get_toc(node_id=<节点>) 展开该子树"
+            % note_depth
+        )
+        kept = []
+        used = 0
+        for line in full.splitlines():
+            extra = len(line) + (1 if kept else 0)
+            if used + extra + 1 + len(note) > budget:
+                break
+            kept.append(line)
+            used += extra
+        toc = "\n".join(kept + [note])
+        return {
+            "toc": toc,
+            "toc_tokens": estimate_tokens(toc),
+            "truncated": True,
+            "shown_depth": note_depth,
+        }
 
     def _record_hits(self, hits: Sequence[Mapping[str, Any]]) -> None:
         for hit in hits:

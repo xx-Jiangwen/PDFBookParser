@@ -67,5 +67,6 @@
   "rerank_model": "qwen3-rerank",
   "rerank_candidates": 20,
   "rerank_cache_dir": "output/cache/rerank",
-  "retrieval_default_mode": "hybrid_rerank"
+  "retrieval_default_mode": "hybrid_rerank",
+  "agent_toc_chars": 6000
 }
