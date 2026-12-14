@@ -2327,7 +2327,8 @@ def _run_rerank_only(
         "sample": base["sample"],
         "rerank": rerank,
         "cost": _cost(gateway, started),
-        "navigation_checks": _navigation_checks(rows),
+        # 重排单独评测没有系统作答行，因此没有导航定点检查。
+        "navigation_checks": [],
     }
     lines = [
         "# P3d 重排单独评测",
